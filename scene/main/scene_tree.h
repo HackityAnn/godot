@@ -37,6 +37,7 @@
 #include "core/templates/paged_allocator.h"
 #include "core/templates/self_list.h"
 #include "scene/main/scene_tree_fti.h"
+#include "servers/display/display_server_enums.h"
 
 #include <cstdlib>
 
@@ -191,6 +192,27 @@ private:
 	bool accessibility_force_update = true;
 	HashSet<ObjectID> accessibility_change_queue;
 	uint64_t accessibility_last_update = 0;
+	void _update_accessibility_focus(DisplayServerEnums::WindowID p_window_id);
+
+	/**
+	 * Returns the current accessibility change queue for external consumers
+	 * (e.g. the Android initial-tree materialization path).  Access is
+	 * guarded by the engine-thread-only call site.
+	 */
+	_FORCE_INLINE_ const HashSet<ObjectID> &get_accessibility_change_queue() const {
+		return accessibility_change_queue;
+	}
+
+	/**
+	 * Processes all queued accessibility updates synchronously for the
+	 * given window.  Used by the Android bridge to ensure the first
+	 * AccessibilityNodeProvider query returns a populated tree.
+	 */
+	void _process_accessibility_queue_sync(int p_window_id);
+
+	// Allow the AccessKit accessibility server to invoke the synchronous
+	// queue processor during the Android initial-tree materialization path.
+	friend class AccessibilityServerAccessKit;
 
 	HashMap<UGCall, Vector<Variant>, UGCall> unique_group_calls;
 	bool ugc_locked = false;

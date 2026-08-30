@@ -32,6 +32,12 @@
 
 #include "accessibility_server_accesskit.h"
 
+#include "core/string/android_resource_id.h"
+#include "scene/main/node.h"
+#include "scene/main/scene_tree.h"
+#include "scene/main/window.h"
+#include "scene/gui/control.h"
+#include "servers/display/display_server.h"
 #include "servers/text/text_server.h"
 
 _FORCE_INLINE_ accesskit_role AccessibilityServerAccessKit::_accessibility_role(AccessibilityServerEnums::AccessibilityRole p_role) const {
@@ -46,6 +52,21 @@ _FORCE_INLINE_ accesskit_action AccessibilityServerAccessKit::_accessibility_act
 		return action_map[p_action];
 	}
 	return ACCESSKIT_ACTION_CLICK;
+}
+
+accesskit_node_id AccessibilityServerAccessKit::_platform_node_id(WindowData *p_wd, const RID &p_rid) {
+#ifdef ANDROID_ENABLED
+	if (p_wd && p_wd->adapter) {
+		if (const int32_t *id = p_wd->android_virtual_ids.getptr(p_rid)) {
+			return static_cast<accesskit_node_id>(*id);
+		}
+		const int32_t id = p_rid == p_wd->root_id ? 1 : p_wd->android_next_virtual_id++;
+		p_wd->android_virtual_ids.insert(p_rid, id);
+		p_wd->android_rids.insert(id, p_rid);
+		return static_cast<accesskit_node_id>(id);
+	}
+#endif
+	return static_cast<accesskit_node_id>(p_rid.get_id());
 }
 
 bool AccessibilityServerAccessKit::window_create(DisplayServerEnums::WindowID p_window_id, void *p_handle) {
@@ -66,6 +87,14 @@ bool AccessibilityServerAccessKit::window_create(DisplayServerEnums::WindowID p_
 #endif
 #ifdef LINUXBSD_ENABLED
 	wd.adapter = accesskit_unix_adapter_new(&_accessibility_initial_tree_update_callback, (void *)(size_t)p_window_id, &_accessibility_action_callback, (void *)(size_t)p_window_id, &_accessibility_deactivation_callback, (void *)(size_t)p_window_id);
+#endif
+#ifdef ANDROID_ENABLED
+	wd.adapter = accesskit_android_adapter_new();
+	wd.android_virtual_ids.insert(wd.root_id, 1);
+	wd.android_rids.insert(1, wd.root_id);
+	wd.android_queued_events = memnew(std::atomic<accesskit_android_queued_events *>(nullptr));
+	wd.android_java_action_events = memnew(std::atomic<accesskit_android_queued_events *>(nullptr));
+	wd.android_initial_tree_update = memnew(std::atomic<accesskit_tree_update *>(nullptr));
 #endif
 	print_verbose(vformat("Accessibility: window %d adapter created.", p_window_id));
 
@@ -94,6 +123,23 @@ void AccessibilityServerAccessKit::window_destroy(DisplayServerEnums::WindowID p
 #endif
 #ifdef LINUXBSD_ENABLED
 	accesskit_unix_adapter_free(wd->adapter);
+#endif
+#ifdef ANDROID_ENABLED
+	// Queued events can only be consumed by queued_events_raise() with a live
+	// Android View and JNIEnv on the UI thread. The Java bridge flushes before
+	// it detaches; do not invoke the JNI-only AccessKit entry point here on the
+	// engine thread during shutdown.
+	wd->android_queued_events->exchange(nullptr, std::memory_order_acq_rel);
+	wd->android_java_action_events->exchange(nullptr, std::memory_order_acq_rel);
+	accesskit_tree_update *initial_tree_update =
+		wd->android_initial_tree_update->exchange(nullptr, std::memory_order_acq_rel);
+	if (initial_tree_update) {
+		accesskit_tree_update_free(initial_tree_update);
+	}
+	memdelete(wd->android_queued_events);
+	memdelete(wd->android_java_action_events);
+	memdelete(wd->android_initial_tree_update);
+	accesskit_android_adapter_free(wd->adapter);
 #endif
 	free_element(wd->root_id);
 
@@ -245,6 +291,16 @@ void AccessibilityServerAccessKit::set_window_callbacks(DisplayServerEnums::Wind
 
 	wd->activate = p_activate_callable;
 	wd->deactivate = p_deativate_callable;
+
+#ifdef ANDROID_ENABLED
+	// Android has no native window-activation callback. Queue the normal Window
+	// lifecycle as soon as the main Window attaches so the engine publishes the
+	// immutable initial snapshot before UIAutomator first asks the provider.
+	// This remains asynchronous; no Android UI-thread request enters the scene.
+	if (!wd->initial_update_completed && wd->activate.is_valid()) {
+		wd->activate.call_deferred();
+	}
+#endif
 }
 
 void AccessibilityServerAccessKit::window_activation_completed(DisplayServerEnums::WindowID p_window_id) {
@@ -253,9 +309,36 @@ void AccessibilityServerAccessKit::window_activation_completed(DisplayServerEnum
 		return;
 	}
 
-	print_verbose(vformat("Accessibility: window %d adapter initial update completed.", p_window_id));
 
+#ifdef ANDROID_ENABLED
+	// Android begins Window activation before all scene controls can acquire
+	// their accessibility elements. Defer exactly once to the next engine turn;
+	// a partial initial update would contain unattached nodes and AccessKit
+	// correctly aborts its tree-consistency check.
+	if (!wd->android_initial_population_deferred) {
+		wd->android_initial_population_deferred = true;
+		if (wd->activate.is_valid()) {
+			wd->activate.call_deferred();
+		}
+		return;
+	}
+	// This callback is dispatched by Window on the engine thread. Materialize
+	// the complete initial snapshot here, before advertising the adapter as
+	// active: Android's first provider query can then consume that committed
+	// snapshot instead of seeing only the bootstrap node.
+	window_initial_populate(p_window_id);
+	if (!wd->initial_update_completed) {
+		// The main Window can attach before it is visible. Keep the adapter
+		// inactive in that case so its first non-blocking provider query queues
+		// this same engine-thread lifecycle callback again after visibility.
+		return;
+	}
+	print_verbose(vformat("Accessibility: window %d adapter activated.", p_window_id));
+	wd->activated = true;
+#else
+	print_verbose(vformat("Accessibility: window %d adapter initial update completed.", p_window_id));
 	wd->initial_update_completed = true;
+#endif
 }
 
 void AccessibilityServerAccessKit::window_deactivation_completed(DisplayServerEnums::WindowID p_window_id) {
@@ -280,6 +363,133 @@ void AccessibilityServerAccessKit::window_deactivation_completed(DisplayServerEn
 	}
 #endif
 	wd->initial_update_completed = false;
+#ifdef ANDROID_ENABLED
+#endif
+}
+
+void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::WindowID p_window_id) {
+	WindowData *wd = windows.getptr(p_window_id);
+	if (!wd) {
+		return;
+	}
+
+	// Walk the scene tree rooted at the window's attached instance and queue
+	// every visible Control for the accessibility update.  This builds the
+	// initial AccessKit node tree synchronously on the engine thread so that
+	// the very first Android AccessibilityNodeProvider query sees a fully
+	// populated virtual tree rather than an empty one.
+	ObjectID oid = DisplayServer::get_singleton()->window_get_attached_instance_id(p_window_id);
+	Window *window = Object::cast_to<Window>(ObjectDB::get_instance(oid));
+	// The root Window can be attached before it is visible. In that interval
+	// get_accessibility_element() deliberately returns an empty RID, so trying
+	// to materialize it would publish a root with no descendants. Leave the
+	// adapter in its bootstrap state and let the next non-blocking query queue
+	// the same zero-argument lifecycle callable after the Window is visible.
+	if (!window || !window->is_visible()) {
+		return;
+	}
+
+	// Queue the root and all descendants.
+	window->queue_accessibility_update();
+	for (int i = 0; i < window->get_child_count(); i++) {
+		_node_recursive_queue_accessibility_update(window->get_child(i));
+	}
+
+	// Process the queued notifications immediately on the engine thread
+	// so that _ensure_node and all update_set_* calls run before any
+	// Android query can fire.  The in_accessibility_update flag must be
+	// set so that update_set_* methods (guarded by the same flag) accept
+	// calls from _process_accessibility_queue_sync rather than rejecting
+	// them as out-of-context mutations.
+	SceneTree *tree = window->get_tree();
+	if (tree) {
+		in_accessibility_update = true;
+		tree->_process_accessibility_queue_sync((int)p_window_id);
+		in_accessibility_update = false;
+	}
+	AccessibilityElement *root = rid_owner.get_or_null(wd->root_id);
+	if (!root || !root->node) {
+		// The callback can run while the Window is entering the tree, before it
+		// is visible and able to produce its root node. Leave no partial update
+		// behind; a later provider query will defer the normal lifecycle again.
+		wd->update.clear();
+		return;
+	}
+	// Publish a complete, immutable initial snapshot before the Java bridge
+	// can expose an event. Set the tree before its nodes, as required by the
+	// AccessKit initial-update contract.
+	accesskit_node_id root_id = _platform_node_id(wd, wd->root_id);
+	accesskit_tree_update *initial_tree_update;
+#ifdef ANDROID_ENABLED
+	// A provider query that races this snapshot (see _android_activation_handler)
+	// can already have delivered the bootstrap tree, which AccessKit adapters
+	// treat as establishing the tree once and for all: it roots at virtual id 0
+	// (the Android host view) with the Godot window (id 1) as its only child,
+	// matching how the Java bridge maps HOST_VIEW_ID to ROOT_VIRTUAL_VIEW_ID=1.
+	// Rooting this snapshot directly at id 1 instead redeclares the tree's root
+	// out from under that already-committed shape; AccessKit's tree-consistency
+	// check then finds node 1 reachable from neither the current tree nor this
+	// update's own links and aborts the process. Keep the same 0 -> 1 shape here
+	// so this snapshot is always a compatible continuation of the bootstrap,
+	// whether or not the bootstrap actually ran first.
+	accesskit_node *host_node = accesskit_node_new(ACCESSKIT_ROLE_WINDOW);
+	accesskit_node_set_label(host_node, "Godot Engine");
+	accesskit_node_push_child(host_node, root_id);
+	initial_tree_update = accesskit_tree_update_with_capacity_and_focus(wd->update.size() + 1, root_id);
+	accesskit_tree_update_set_tree(initial_tree_update, accesskit_tree_new(0));
+	accesskit_tree_update_push_node(initial_tree_update, 0, host_node);
+#else
+	initial_tree_update = accesskit_tree_update_with_capacity_and_focus(wd->update.size(), root_id);
+	accesskit_tree_update_set_tree(initial_tree_update, accesskit_tree_new(root_id));
+#endif
+	for (const RID &rid : wd->update) {
+		AccessibilityElement *element = rid_owner.get_or_null(rid);
+		if (element && element->node) {
+			for (const RID &child_rid : element->children) {
+				accesskit_node_push_child(element->node, _platform_node_id(wd, child_rid));
+			}
+			accesskit_tree_update_push_node(initial_tree_update, _platform_node_id(wd, rid), element->node);
+			element->node = nullptr;
+		}
+	}
+	wd->update.clear();
+	// window_initial_populate() overrides a base virtual and must exist (and
+	// compile) on every platform, but it is only ever called from Android-
+	// guarded code (window_activation_completed()'s own #ifdef ANDROID_ENABLED
+	// block) -- the cross-thread handoff below is specifically Android's own
+	// JNI UI-thread/engine-thread scheme (see WindowData::android_initial_
+	// tree_update's own comment), which does not exist as a field on other
+	// platforms. Free the built update immediately there instead: this path
+	// is unreachable today, but must not leak initial_tree_update if it ever
+	// is.
+#ifdef ANDROID_ENABLED
+	accesskit_tree_update *old_tree_update =
+		wd->android_initial_tree_update->exchange(initial_tree_update, std::memory_order_acq_rel);
+	if (old_tree_update) {
+		accesskit_tree_update_free(old_tree_update);
+	}
+#else
+	accesskit_tree_update_free(initial_tree_update);
+#endif
+
+	// Mark this only after publishing the complete snapshot.
+	wd->initial_update_completed = true;
+}
+
+void AccessibilityServerAccessKit::_node_recursive_queue_accessibility_update(Node *p_node) {
+	if (!p_node) {
+		return;
+	}
+	// Match Window::_accessibility_notify_enter(): every node that can be
+	// referenced by a parent must receive an update, including hidden controls.
+	// Their normal notifications set hidden state; omitting them leaves a parent
+	// edge pointing at a node absent from the initial AccessKit update.
+	if (p_node->is_inside_tree() && !p_node->is_part_of_edited_scene()) {
+		p_node->queue_accessibility_update();
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		_node_recursive_queue_accessibility_update(p_node->get_child(i));
+	}
 }
 
 RID AccessibilityServerAccessKit::create_element(DisplayServerEnums::WindowID p_window_id, AccessibilityServerEnums::AccessibilityRole p_role) {
@@ -568,8 +778,8 @@ RID AccessibilityServerAccessKit::create_sub_text_edit_elements(const RID &p_par
 		if (i > 0) {
 			RID prev_rid = root_ae->children[i - 1];
 			AccessibilityElement *prev_ae = rid_owner.get_or_null(prev_rid);
-			accesskit_node_set_previous_on_line(text_elements[i]->node, (accesskit_node_id)prev_rid.get_id());
-			accesskit_node_set_next_on_line(prev_ae->node, (accesskit_node_id)rid.get_id());
+			accesskit_node_set_previous_on_line(text_elements[i]->node, _platform_node_id(wd, prev_rid));
+			accesskit_node_set_next_on_line(prev_ae->node, _platform_node_id(wd, rid));
 		}
 	}
 
@@ -591,6 +801,18 @@ void AccessibilityServerAccessKit::_free_recursive(WindowData *p_wd, const RID &
 	if (ae->node) {
 		accesskit_node_free(ae->node);
 	}
+#ifdef ANDROID_ENABLED
+	// Android can prefetch a virtual child after the engine has removed the
+	// corresponding Control (notably when a dialog closes). Keep the two
+	// identity maps in lockstep with the RID owner so that request is rejected
+	// instead of being forwarded to AccessKit with a dangling node ID.
+	if (p_wd) {
+		if (const int32_t *virtual_id = p_wd->android_virtual_ids.getptr(p_id)) {
+			p_wd->android_rids.erase(*virtual_id);
+			p_wd->android_virtual_ids.erase(p_id);
+		}
+	}
+#endif
 	memdelete(ae);
 	rid_owner.free(p_id);
 }
@@ -655,18 +877,18 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 	AccessibilityElement *focus_ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(static_cast<AccessibilityServerAccessKit *>(get_singleton())->focus);
 	uint32_t update_size = wd.update.size();
 
-	accesskit_node_id ac_focus = (accesskit_node_id)wd.root_id.get_id();
+	accesskit_node_id ac_focus = static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, wd.root_id);
 	if (focus_ae && focus_ae->window_id == window_id) {
-		ac_focus = (accesskit_node_id) static_cast<AccessibilityServerAccessKit *>(get_singleton())->focus.get_id();
+		ac_focus = static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, static_cast<AccessibilityServerAccessKit *>(get_singleton())->focus);
 	}
 	accesskit_tree_update *tree_update = (update_size > 0) ? accesskit_tree_update_with_capacity_and_focus(update_size, ac_focus) : accesskit_tree_update_with_focus(ac_focus);
 	for (const RID &rid : wd.update) {
 		AccessibilityElement *ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(rid);
 		if (ae && ae->node) {
 			for (const RID &child_rid : ae->children) {
-				accesskit_node_push_child(ae->node, (accesskit_node_id)child_rid.get_id());
+				accesskit_node_push_child(ae->node, static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, child_rid));
 			}
-			accesskit_tree_update_push_node(tree_update, (accesskit_node_id)rid.get_id(), ae->node);
+			accesskit_tree_update_push_node(tree_update, static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, rid), ae->node);
 			ae->node = nullptr;
 		}
 	}
@@ -694,6 +916,23 @@ void AccessibilityServerAccessKit::update_if_active(const Callable &p_callable) 
 #ifdef LINUXBSD_ENABLED
 		accesskit_unix_adapter_update_if_active(window.value.adapter, _accessibility_build_tree_update, (void *)(size_t)window.key);
 #endif
+#ifdef ANDROID_ENABLED
+	if (window.value.activated) {
+			// The engine thread never has a valid JNIEnv or host view —
+			// it can only store events for the UI thread to raise.
+			accesskit_android_queued_events *queued_events =
+				accesskit_android_adapter_update_if_active(
+					window.value.adapter, _accessibility_build_tree_update, (void *)(size_t)window.key);
+			if (queued_events) {
+				accesskit_android_queued_events *prev =
+					window.value.android_queued_events->exchange(queued_events, std::memory_order_acq_rel);
+				// prev, if non-null, is a tree-update batch that the Java bridge
+				// has not yet flushed. The new snapshot (queued_events) supersedes
+				// it, so we drop prev without raising — the bridge will deliver
+				// queued_events on the next flush, which is the freshest tree.
+			}
+		}
+#endif
 	}
 	update_cb = Callable();
 }
@@ -709,6 +948,11 @@ _FORCE_INLINE_ void AccessibilityServerAccessKit::_ensure_node(const RID &p_id, 
 		// Re-apply stored name if any, so nodes recreated by _ensure_node
 		// retain their label even if the caller doesn't re-set all properties.
 		String full_name = (p_ae->name + " " + p_ae->name_extra_info).strip_edges();
+#ifdef ANDROID_ENABLED
+		if (!p_ae->accessibility_id.is_empty()) {
+			full_name = "godot-accessibility-id:" + p_ae->accessibility_id + "\n" + full_name;
+		}
+#endif
 		if (!full_name.is_empty()) {
 			accesskit_node_set_label(p_ae->node, full_name.utf8().ptr());
 		}
@@ -765,6 +1009,11 @@ void AccessibilityServerAccessKit::update_set_name(const RID &p_id, const String
 
 	ae->name = p_name;
 	String full_name = (ae->name + " " + ae->name_extra_info).strip_edges();
+#ifdef ANDROID_ENABLED
+	if (!ae->accessibility_id.is_empty()) {
+		full_name = "godot-accessibility-id:" + ae->accessibility_id + "\n" + full_name;
+	}
+#endif
 	if (!full_name.is_empty()) {
 		accesskit_node_set_label(ae->node, full_name.utf8().ptr());
 	} else {
@@ -809,11 +1058,41 @@ void AccessibilityServerAccessKit::update_set_extra_info(const RID &p_id, const 
 
 	ae->name_extra_info = p_name_extra_info;
 	String full_name = (ae->name + " " + ae->name_extra_info).strip_edges();
+#ifdef ANDROID_ENABLED
+	if (!ae->accessibility_id.is_empty()) {
+		full_name = "godot-accessibility-id:" + ae->accessibility_id + "\n" + full_name;
+	}
+#endif
 	if (!full_name.is_empty()) {
 		accesskit_node_set_label(ae->node, full_name.utf8().ptr());
 	} else {
 		accesskit_node_clear_label(ae->node);
 	}
+}
+
+void AccessibilityServerAccessKit::update_set_accessibility_id(const RID &p_id, const String &p_id_name) {
+	AccessibilityElement *ae = rid_owner.get_or_null(p_id);
+	if (!ae) {
+		return;
+	}
+	ae->accessibility_id = p_id_name;
+
+#ifdef ANDROID_ENABLED
+	// Android's adapter allocates virtual-view IDs lazily, so their numeric
+	// values cannot be derived from Godot RIDs. Carry the stable ID in the label
+	// that the adapter copies into AccessibilityNodeInfo; Java strips this
+	// private prefix before the node is returned to Android clients.
+	_ensure_node(p_id, ae);
+	String label = (ae->name + " " + ae->name_extra_info).strip_edges();
+	if (!p_id_name.is_empty()) {
+		label = "godot-accessibility-id:" + p_id_name + "\n" + label;
+	}
+	if (label.is_empty()) {
+		accesskit_node_clear_label(ae->node);
+	} else {
+		accesskit_node_set_label(ae->node, label.utf8().ptr());
+	}
+#endif
 }
 
 void AccessibilityServerAccessKit::update_set_description(const RID &p_id, const String &p_description) {
@@ -823,8 +1102,17 @@ void AccessibilityServerAccessKit::update_set_description(const RID &p_id, const
 	ERR_FAIL_NULL(ae);
 	_ensure_node(p_id, ae);
 
-	if (!p_description.is_empty()) {
-		accesskit_node_set_description(ae->node, p_description.utf8().ptr());
+	String description = p_description;
+#ifdef ANDROID_ENABLED
+	// Some Android roles (notably Dialog) expose AccessKit's description but
+	// not its label. Carry the stable-ID marker through both fields; Java strips
+	// it before returning the node, preserving the user-visible description.
+	if (!ae->accessibility_id.is_empty()) {
+		description = "godot-accessibility-id:" + ae->accessibility_id + "\n" + description;
+	}
+#endif
+	if (!description.is_empty()) {
+		accesskit_node_set_description(ae->node, description.utf8().ptr());
 	} else {
 		accesskit_node_clear_description(ae->node);
 	}
@@ -837,16 +1125,15 @@ void AccessibilityServerAccessKit::update_set_value(const RID &p_id, const Strin
 	ERR_FAIL_NULL(ae);
 	_ensure_node(p_id, ae);
 
-	if (!p_value.is_empty()) {
-		Vector<uint8_t> ch_length;
-		ae->value = p_value;
-		accesskit_node_set_value(ae->node, p_value.utf8(&ch_length).ptr());
-		accesskit_node_set_character_lengths(ae->node, ch_length.size(), ch_length.ptr());
-	} else {
-		ae->value = String();
-		accesskit_node_clear_value(ae->node);
-		accesskit_node_clear_character_lengths(ae->node);
-	}
+	// An empty value is still meaningful for editable controls: Android uses
+	// the presence of the AccessKit value together with ACTION_SET_VALUE to
+	// expose ACTION_SET_TEXT. Keep it distinct from an element that never set
+	// a value at all.
+	Vector<uint8_t> ch_length;
+	ae->value = p_value;
+	CharString utf8_value = p_value.utf8(&ch_length);
+	accesskit_node_set_value(ae->node, p_value.is_empty() ? "" : utf8_value.ptr());
+	accesskit_node_set_character_lengths(ae->node, ch_length.size(), ch_length.ptr());
 }
 
 void AccessibilityServerAccessKit::update_set_tooltip(const RID &p_id, const String &p_tooltip) {
@@ -899,7 +1186,7 @@ void AccessibilityServerAccessKit::update_add_child(const RID &p_id, const RID &
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_child(ae->node, (accesskit_node_id)p_child_id.get_id());
+	accesskit_node_push_child(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_child_id));
 }
 
 void AccessibilityServerAccessKit::update_add_related_controls(const RID &p_id, const RID &p_related_id) {
@@ -912,7 +1199,7 @@ void AccessibilityServerAccessKit::update_add_related_controls(const RID &p_id, 
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_controlled(ae->node, (accesskit_node_id)p_related_id.get_id());
+	accesskit_node_push_controlled(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_related_id));
 }
 
 void AccessibilityServerAccessKit::update_add_related_details(const RID &p_id, const RID &p_related_id) {
@@ -925,7 +1212,7 @@ void AccessibilityServerAccessKit::update_add_related_details(const RID &p_id, c
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_detail(ae->node, (accesskit_node_id)p_related_id.get_id());
+	accesskit_node_push_detail(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_related_id));
 }
 
 void AccessibilityServerAccessKit::update_add_related_described_by(const RID &p_id, const RID &p_related_id) {
@@ -938,7 +1225,7 @@ void AccessibilityServerAccessKit::update_add_related_described_by(const RID &p_
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_described_by(ae->node, (accesskit_node_id)p_related_id.get_id());
+	accesskit_node_push_described_by(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_related_id));
 }
 
 void AccessibilityServerAccessKit::update_add_related_flow_to(const RID &p_id, const RID &p_related_id) {
@@ -951,7 +1238,7 @@ void AccessibilityServerAccessKit::update_add_related_flow_to(const RID &p_id, c
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_flow_to(ae->node, (accesskit_node_id)p_related_id.get_id());
+	accesskit_node_push_flow_to(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_related_id));
 }
 
 void AccessibilityServerAccessKit::update_add_related_labeled_by(const RID &p_id, const RID &p_related_id) {
@@ -964,7 +1251,7 @@ void AccessibilityServerAccessKit::update_add_related_labeled_by(const RID &p_id
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_labelled_by(ae->node, (accesskit_node_id)p_related_id.get_id());
+	accesskit_node_push_labelled_by(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_related_id));
 }
 
 void AccessibilityServerAccessKit::update_add_related_radio_group(const RID &p_id, const RID &p_related_id) {
@@ -977,7 +1264,7 @@ void AccessibilityServerAccessKit::update_add_related_radio_group(const RID &p_i
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_push_to_radio_group(ae->node, (accesskit_node_id)p_related_id.get_id());
+	accesskit_node_push_to_radio_group(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_related_id));
 }
 
 void AccessibilityServerAccessKit::update_set_active_descendant(const RID &p_id, const RID &p_other_id) {
@@ -990,7 +1277,7 @@ void AccessibilityServerAccessKit::update_set_active_descendant(const RID &p_id,
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_set_active_descendant(ae->node, (accesskit_node_id)p_other_id.get_id());
+	accesskit_node_set_active_descendant(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_other_id));
 }
 
 void AccessibilityServerAccessKit::update_set_next_on_line(const RID &p_id, const RID &p_other_id) {
@@ -1003,7 +1290,7 @@ void AccessibilityServerAccessKit::update_set_next_on_line(const RID &p_id, cons
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_set_next_on_line(ae->node, (accesskit_node_id)p_other_id.get_id());
+	accesskit_node_set_next_on_line(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_other_id));
 }
 
 void AccessibilityServerAccessKit::update_set_previous_on_line(const RID &p_id, const RID &p_other_id) {
@@ -1016,7 +1303,7 @@ void AccessibilityServerAccessKit::update_set_previous_on_line(const RID &p_id, 
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_set_previous_on_line(ae->node, (accesskit_node_id)p_other_id.get_id());
+	accesskit_node_set_previous_on_line(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_other_id));
 }
 
 void AccessibilityServerAccessKit::update_set_member_of(const RID &p_id, const RID &p_group_id) {
@@ -1029,7 +1316,7 @@ void AccessibilityServerAccessKit::update_set_member_of(const RID &p_id, const R
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_set_member_of(ae->node, (accesskit_node_id)p_group_id.get_id());
+	accesskit_node_set_member_of(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_group_id));
 }
 
 void AccessibilityServerAccessKit::update_set_in_page_link_target(const RID &p_id, const RID &p_other_id) {
@@ -1042,7 +1329,7 @@ void AccessibilityServerAccessKit::update_set_in_page_link_target(const RID &p_i
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_set_in_page_link_target(ae->node, (accesskit_node_id)p_other_id.get_id());
+	accesskit_node_set_in_page_link_target(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_other_id));
 }
 
 void AccessibilityServerAccessKit::update_set_error_message(const RID &p_id, const RID &p_other_id) {
@@ -1055,7 +1342,7 @@ void AccessibilityServerAccessKit::update_set_error_message(const RID &p_id, con
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
 
-	accesskit_node_set_error_message(ae->node, (accesskit_node_id)p_other_id.get_id());
+	accesskit_node_set_error_message(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_other_id));
 }
 
 void AccessibilityServerAccessKit::update_set_live(const RID &p_id, AccessibilityServerEnums::AccessibilityLiveMode p_live) {
@@ -1435,9 +1722,9 @@ void AccessibilityServerAccessKit::update_set_text_selection(const RID &p_id, co
 	_ensure_node(p_id, ae);
 
 	accesskit_text_selection sel;
-	sel.anchor.node = (accesskit_node_id)start_rid.get_id();
+	sel.anchor.node = _platform_node_id(windows.getptr(ae->window_id), start_rid);
 	sel.anchor.character_index = start_pos;
-	sel.focus.node = (accesskit_node_id)end_rid.get_id();
+	sel.focus.node = _platform_node_id(windows.getptr(ae->window_id), end_rid);
 	sel.focus.character_index = end_pos;
 	accesskit_node_set_text_selection(ae->node, sel);
 }
@@ -1789,5 +2076,341 @@ AccessibilityServerAccessKit::~AccessibilityServerAccessKit() {}
 void AccessibilityServerAccessKit::register_create_func() {
 	register_create_function("accesskit", create_func);
 }
+
+#ifdef ANDROID_ENABLED
+
+// Android activation handler: called by the adapter when activation is needed.
+accesskit_tree_update *
+	AccessibilityServerAccessKit::_android_activation_handler(void *p_user_data) {
+	// This callback is invoked by Android on its UI thread. It must not call
+	// _accessibility_build_tree_update(), inspect WindowData::update, or touch
+	// an AccessKit node, all of which are engine-thread-owned.
+	DisplayServerEnums::WindowID window_id = (DisplayServerEnums::WindowID)(size_t)p_user_data;
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	WindowData *wd = srv ? srv->windows.getptr(window_id) : nullptr;
+	if (!wd) {
+		return nullptr;
+	}
+
+	accesskit_tree_update *tree_update =
+		wd->android_initial_tree_update->exchange(nullptr, std::memory_order_acq_rel);
+	if (tree_update) {
+		return tree_update;
+	}
+
+	// The engine has not produced its complete snapshot yet. Establish the
+	// minimal host -> Godot-root tree so later incremental node updates have a
+	// valid root; window_initial_populate() detects this active state and keeps
+	// its populated nodes queued for that incremental update.
+	accesskit_node *host_node = accesskit_node_new(ACCESSKIT_ROLE_WINDOW);
+	accesskit_node_set_label(host_node, "Godot Engine");
+	accesskit_node_set_busy(host_node);
+	accesskit_node_id root_id = srv->_platform_node_id(wd, wd->root_id);
+	tree_update = accesskit_tree_update_with_capacity_and_focus(2, 0);
+	accesskit_tree_update_set_tree(tree_update, accesskit_tree_new(0));
+	// accesskit_tree_update_push_node() transfers host_node to the update.
+	// Link the Godot root before that transfer; otherwise the update contains
+	// node 1 without a parent, which violates AccessKit's tree invariant as
+	// soon as Android asks for focus during initial provider activation.
+	accesskit_node_push_child(host_node, root_id);
+	accesskit_tree_update_push_node(tree_update, 0, host_node);
+	accesskit_tree_update_push_node(tree_update, root_id, accesskit_node_new(ACCESSKIT_ROLE_WINDOW));
+	accesskit_tree_update_set_focus(tree_update, root_id);
+	if (wd->activate.is_valid()) {
+		wd->activate.call_deferred();
+	}
+	return tree_update;
+}
+
+// Android action handler: called by the adapter when an action is performed.
+// Actions are deferred to the engine thread via call_deferred() to avoid
+// blocking the Android UI thread (architecture doc: "Actions are translated
+// by AccessKit then deferred onto Godot's normal main-thread dispatch.").
+void AccessibilityServerAccessKit::_android_action_handler(
+	struct accesskit_action_request *p_request, void *p_user_data) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv) {
+		return;
+	}
+	const RID *mapped_rid = nullptr;
+	DisplayServerEnums::WindowID window_id = DisplayServerEnums::INVALID_WINDOW_ID;
+	for (KeyValue<DisplayServerEnums::WindowID, WindowData> &window : srv->windows) {
+		mapped_rid = window.value.android_rids.getptr(static_cast<int32_t>(p_request->target_node));
+		if (mapped_rid) {
+			window_id = window.key;
+			break;
+		}
+	}
+	if (!mapped_rid) {
+		return;
+	}
+
+	// AccessKit gives the Android adapter's callback our platform node ID,
+	// whereas the shared Godot dispatch path expects a RID. Translate only the
+	// target and reuse that path so SET_VALUE and scroll action payloads are
+	// preserved and all callbacks remain deferred to the engine thread.
+	accesskit_action_request request = *p_request;
+	request.target_node = mapped_rid->get_id();
+	_accessibility_action_callback(&request, (void *)(size_t)window_id);
+}
+
+// JNI: Create accessibility node info for a virtual view.
+jobject AccessibilityServerAccessKit::android_create_accessibility_node_info(JNIEnv *p_env,
+		jobject p_host, jint p_node_id, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host) {
+		return nullptr;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd || !wd->adapter) {
+		return nullptr;
+	}
+	// Do not let an Android provider request establish the adapter's fallback
+	// bootstrap tree while the engine is still assembling the first complete
+	// snapshot. That fallback cannot later be replaced by an initial update and
+	// turns the first real descendants into unreachable nodes. Java retries
+	// after its content-change notification once this engine-thread lifecycle
+	// pass has completed.
+	if (!wd->initial_update_completed) {
+		if (wd->activate.is_valid()) {
+			wd->activate.call_deferred();
+		}
+		return nullptr;
+	}
+	if (p_node_id > 1 && !wd->android_rids.has(p_node_id)) {
+		return nullptr;
+	}
+	jobject node_info = accesskit_android_adapter_create_accessibility_node_info(
+		wd->adapter, _android_activation_handler, (void *)(size_t)p_window_id,
+		p_env, p_host, p_node_id);
+	print_line(vformat("Accessibility Android: requested virtual node %d: %s.", p_node_id, node_info ? "present" : "missing"));
+	return node_info;
+}
+
+// JNI: Find focused node.
+jobject AccessibilityServerAccessKit::android_find_focus(JNIEnv *p_env, jobject p_host,
+		jint p_focus_type, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host) {
+		return nullptr;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd || !wd->adapter || !wd->initial_update_completed) {
+		return nullptr;
+	}
+	return accesskit_android_adapter_find_focus(
+		wd->adapter, _android_activation_handler, (void *)(size_t)p_window_id,
+		p_env, p_host, p_focus_type);
+}
+
+// JNI: Perform an accessibility action on a node.
+void AccessibilityServerAccessKit::android_perform_action(JNIEnv *p_env, jobject p_host,
+		jint p_node_id, jint p_android_action, jobject p_android_args, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host) {
+		return;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd || !wd->adapter) {
+		return;
+	}
+	accesskit_android_platform_action *platform_action =
+		accesskit_android_platform_action_from_java(p_env, p_android_action, p_android_args);
+	if (!platform_action) {
+		return;
+	}
+	accesskit_android_queued_events *action_events =
+		accesskit_android_adapter_perform_action(
+			wd->adapter, _android_action_handler, (void *)srv,
+			p_node_id, platform_action);
+	accesskit_android_platform_action_free(platform_action);
+	// Retain the returned event batch for the UI thread to raise via
+	// android_flush_events().  The engine thread never raises Android
+	// framework events directly.
+	if (action_events) {
+		accesskit_android_queued_events *prev =
+			wd->android_java_action_events->exchange(action_events, std::memory_order_acq_rel);
+		if (prev) {
+			// This JNI call is on the UI thread, so the previous batch can be
+			// delivered and released with its required valid JNI context.
+			accesskit_android_queued_events_raise(prev, p_env, p_host);
+		}
+	}
+}
+
+bool AccessibilityServerAccessKit::android_perform_set_text_action(JNIEnv *p_env, jobject p_host,
+		jint p_node_id, jstring p_text, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host) {
+		return false;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd || !wd->adapter) {
+		return false;
+	}
+	const RID *rid = wd->android_rids.getptr(p_node_id);
+	if (!rid) {
+		return false;
+	}
+	AccessibilityElement *element = srv->rid_owner.get_or_null(*rid);
+	if (!element) {
+		return false;
+	}
+	String text;
+	if (p_text) {
+		const char *text_chars = p_env->GetStringUTFChars(p_text, nullptr);
+		if (!text_chars) {
+			return false;
+		}
+		text = String::utf8(text_chars);
+		p_env->ReleaseStringUTFChars(p_text, text_chars);
+	}
+	// Try the direct SET_VALUE callback first.  Editable controls (LineEdit,
+	// TextEdit) register this during NOTIFICATION_ACCESSIBILITY_UPDATE so that
+	// the Android ACTION_SET_TEXT dispatch reaches the control's set_text()
+	// callback without needing a round-trip through the platform adapter.
+	Callable *callback = element->actions.getptr(ACCESSKIT_ACTION_SET_VALUE);
+	if (!callback || !callback->is_valid()) {
+		// Editable controls also expose the standard AccessKit replacement
+		// action. Some Android adapter versions omit SET_VALUE while retaining
+		// that action, so use it as the platform SET_TEXT fallback.
+		callback = element->actions.getptr(ACCESSKIT_ACTION_REPLACE_SELECTED_TEXT);
+	}
+	if (callback && callback->is_valid()) {
+		// The node ID came from the adapter's current immutable snapshot, so
+		// this dispatch cannot select a duplicate or hidden control with the
+		// same label.
+		callback->call_deferred(text);
+		return true;
+	}
+	// Fallback: route through the normal Android action dispatch path so that
+	// the platform adapter can translate ACTION_SET_TEXT → SET_VALUE /
+	// REPLACE_SELECTED_TEXT even when the direct callback is unavailable.
+	android_perform_action(p_env, p_host, p_node_id,
+			0x00004000, nullptr, p_window_id);
+	return true;
+}
+
+// JNI: Handle hover exploration event.
+void AccessibilityServerAccessKit::android_hover_event(JNIEnv *p_env, jobject p_host,
+		jint p_action, jfloat p_x, jfloat p_y, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host) {
+		return;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd || !wd->adapter) {
+		return;
+	}
+	accesskit_android_queued_events *hover_events =
+		accesskit_android_adapter_on_hover_event(
+			wd->adapter, _android_activation_handler, (void *)(size_t)p_window_id,
+			p_action, p_x, p_y);
+	// Retain the returned event batch for the UI thread to raise via
+	// android_flush_events().  The engine thread never raises Android
+	// framework events directly.
+	if (hover_events) {
+		accesskit_android_queued_events *prev =
+			wd->android_java_action_events->exchange(hover_events, std::memory_order_acq_rel);
+		if (prev) {
+			accesskit_android_queued_events_raise(prev, p_env, p_host);
+		}
+	}
+}
+
+// JNI: Flush queued events to the Android UI thread.
+bool AccessibilityServerAccessKit::android_flush_events(JNIEnv *p_env, jobject p_host, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host) {
+		return false;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd || !wd->adapter) {
+		return false;
+	}
+	bool raised = false;
+	accesskit_android_queued_events *tree_events =
+		wd->android_queued_events->exchange(nullptr, std::memory_order_acq_rel);
+	if (tree_events) {
+		accesskit_android_queued_events_raise(tree_events, p_env, p_host);
+		raised = true;
+	}
+	accesskit_android_queued_events *action_events =
+		wd->android_java_action_events->exchange(nullptr, std::memory_order_acq_rel);
+	if (action_events) {
+		accesskit_android_queued_events_raise(action_events, p_env, p_host);
+		raised = true;
+	}
+	return raised;
+}
+
+// JNI: Set viewIdResourceName on a node info based on Control.accessibility_id.
+// All local references are properly deleted on every path to avoid JNI
+// local-ref table exhaustion.
+void AccessibilityServerAccessKit::android_set_node_view_id_resource_name(JNIEnv *p_env, jobject p_host, jobject p_node_info,
+		jint p_node_id, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env || !p_host || !p_node_info) {
+		return;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd) {
+		return;
+	}
+	// The adapter returns platform node IDs assigned during tree construction.
+	// Do not apply a +1 offset fallback: it aliases dynamic dialog roots to
+	// the next static control, breaking stable-ID resolution for dialogs.
+	const RID *mapped_rid = wd->android_rids.getptr(p_node_id);
+	if (!mapped_rid) {
+		return;
+	}
+	RID rid = *mapped_rid;
+	AccessibilityElement *ae = srv->rid_owner.get_or_null(rid);
+	if (!ae || ae->accessibility_id.is_empty()) {
+		return;
+	}
+	const String &accessibility_id = ae->accessibility_id;
+	// Validate accessibility_id as a valid Android resource ID name.
+	// Resource ID names must match [a-z][a-z0-9_]*.
+	if (!is_valid_android_resource_id(accessibility_id)) {
+		return; // Invalid resource ID name.
+	}
+	// All local refs tracked and deleted at the end to prevent leaks
+	// on every error path in the nested chain.
+	jclass host_class = p_env->GetObjectClass(p_host);
+		jmethodID get_context_method = p_env->GetMethodID(host_class, "getContext", "()Landroid/content/Context;");
+		if (get_context_method) {
+			jobject context = p_env->CallObjectMethod(p_host, get_context_method);
+			if (context) {
+				jclass context_class = p_env->GetObjectClass(context);
+				jmethodID get_package_method = p_env->GetMethodID(context_class, "getPackageName", "()Ljava/lang/String;");
+				if (get_package_method) {
+					jstring package_name = (jstring)p_env->CallObjectMethod(context, get_package_method);
+					if (package_name) {
+						const char *package_chars = p_env->GetStringUTFChars(package_name, nullptr);
+						if (package_chars) {
+							const String view_id_resource_name = String::utf8(package_chars) + ":id/" + accessibility_id;
+							p_env->ReleaseStringUTFChars(package_name, package_chars);
+							jclass node_info_class = p_env->GetObjectClass(p_node_info);
+							jmethodID set_view_id_method = p_env->GetMethodID(node_info_class, "setViewIdResourceName", "(Ljava/lang/String;)V");
+							if (set_view_id_method) {
+								jstring resource_name = p_env->NewStringUTF(view_id_resource_name.utf8().ptr());
+								if (resource_name) {
+									p_env->CallVoidMethod(p_node_info, set_view_id_method, resource_name);
+									p_env->DeleteLocalRef(resource_name);
+								}
+							}
+							p_env->DeleteLocalRef(node_info_class);
+						}
+						p_env->DeleteLocalRef(package_name);
+					}
+				}
+				p_env->DeleteLocalRef(context_class);
+				p_env->DeleteLocalRef(context);
+			}
+		}
+		p_env->DeleteLocalRef(host_class);
+	}
+#endif // ANDROID_ENABLED
 
 #endif // ACCESSKIT_ENABLED

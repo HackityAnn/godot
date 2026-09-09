@@ -36,8 +36,10 @@ import android.view.View;
 import android.view.MotionEvent;
 import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
+import android.content.Context;
 import android.util.Log;
 
 import androidx.annotation.Keep;
@@ -615,6 +617,24 @@ public class GodotAccessibilityBridge {
 		// early provider query can otherwise raise against a null parent. Keep
 		// the committed batch for the delayed UI-thread retry instead.
 		if (!hostView.isAttachedToWindow()) {
+			return false;
+		}
+		// Task 0295 postmortem (Food Forest, 2026-09-09): AccessibilityManager.
+		// sendAccessibilityEvent() throws IllegalStateException("Accessibility off.
+		// Did you forget to check that?") when accessibility isn't currently enabled
+		// -- a hard contract of that API, not a bug in it. UiAutomator/Maestro connect
+		// via the transient UiAutomation API rather than a bound AccessibilityService
+		// (confirmed live: `dumpsys accessibility` shows no registered service even
+		// mid-test), so the system's enabled flag toggles on/off around each individual
+		// query rather than staying continuously on -- and our own flush (scheduled
+		// reactively after every node query, and periodically) can land in the gap
+		// right after it toggles off. AccessKit's own Android adapter doesn't guard
+		// against this itself (confirmed against its actual upstream source: raise()
+		// unconditionally calls into requestSendAccessibilityEvent), so it's on us to
+		// check first. Reproduced live: this exact call, this exact exception, crashed
+		// the app on every clean login->register screen swap before this check existed.
+		AccessibilityManager am = (AccessibilityManager) hostView.getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+		if (am == null || !am.isEnabled()) {
 			return false;
 		}
 		try {

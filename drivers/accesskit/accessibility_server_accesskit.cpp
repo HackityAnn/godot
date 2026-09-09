@@ -62,6 +62,16 @@ accesskit_node_id AccessibilityServerAccessKit::_platform_node_id(WindowData *p_
 			return static_cast<accesskit_node_id>(*id);
 		}
 		const int32_t id = p_rid == p_wd->root_id ? 1 : p_wd->android_next_virtual_id++;
+		// Food Forest postmortem (task 0295, 2026-09-09): chasing a crash where a
+		// text-run node ends up with no value on the AccessKit/Rust side despite
+		// our own C++ side demonstrably setting (and reading back) that exact
+		// value at creation time. A plain monotonic counter can't legitimately
+		// mint the same "fresh" id twice -- if this check ever fires, something
+		// else is inserting into android_rids directly, or the counter itself
+		// got reset/corrupted, and THAT'S the collision, not a coincidence.
+		if (const RID *existing = p_wd->android_rids.getptr(id)) {
+			print_line(vformat("Accessibility: ID COLLISION -- freshly allocated id %d was already mapped to rid=%d (now reassigning to rid=%d)", id, existing->get_id(), p_rid.get_id()));
+		}
 		p_wd->android_virtual_ids.insert(p_rid, id);
 		p_wd->android_rids.insert(id, p_rid);
 		return static_cast<accesskit_node_id>(id);
@@ -679,6 +689,17 @@ RID AccessibilityServerAccessKit::create_sub_text_edit_elements(const RID &p_par
 			const Vector<uint8_t> &word_starts = subrun_word_starts[rr];
 			const Vector2i &cur_range = subrun_ranges[rr];
 
+			String sub_t = run_t.substr(cur_range.x - range.x, cur_range.y - cur_range.x);
+			if (sub_t.is_empty()) {
+				// Food Forest postmortem (task 0295, 2026-09-09): this used to create
+				// and register the element (text_elements.push_back) BEFORE this check,
+				// so an empty subrun left a genuine, permanently value-less TEXT_RUN node
+				// in the tree from its very first build -- not just on a later rebuild.
+				// Skip it entirely instead; nothing downstream needs an empty subrun's
+				// own node (the run's real content, if any, is covered by its siblings).
+				continue;
+			}
+
 			AccessibilityElement *ae = memnew(AccessibilityElement);
 			ae->role = ACCESSKIT_ROLE_TEXT_RUN;
 			ae->window_id = parent_ae->window_id;
@@ -688,11 +709,6 @@ RID AccessibilityServerAccessKit::create_sub_text_edit_elements(const RID &p_par
 
 			text_elements.push_back(ae);
 
-			String sub_t = run_t.substr(cur_range.x - range.x, cur_range.y - cur_range.x);
-			if (sub_t.is_empty()) {
-				continue;
-			}
-
 			// UTF-8 text and char lengths.
 			Vector<uint8_t> char_lengths;
 			CharString text = sub_t.utf8(&char_lengths);
@@ -700,6 +716,9 @@ RID AccessibilityServerAccessKit::create_sub_text_edit_elements(const RID &p_par
 			ae->value = sub_t;
 			accesskit_node_set_value(ae->node, text.ptr());
 			accesskit_node_set_character_lengths(ae->node, char_lengths.size(), char_lengths.ptr());
+			ae->text_run_data_cached = true;
+			ae->text_run_cached_value = sub_t;
+			ae->text_run_cached_char_lengths = char_lengths;
 
 			accesskit_node_set_word_starts(ae->node, word_starts.size(), word_starts.ptr());
 
@@ -739,6 +758,8 @@ RID AccessibilityServerAccessKit::create_sub_text_edit_elements(const RID &p_par
 
 			accesskit_node_set_character_positions(ae->node, char_positions.size(), char_positions.ptr());
 			accesskit_node_set_character_widths(ae->node, char_widths.size(), char_widths.ptr());
+			ae->text_run_cached_char_positions = char_positions;
+			ae->text_run_cached_char_widths = char_widths;
 
 			RID font_rid = TS->shaped_get_run_font_rid(p_shaped_text, i);
 			if (font_rid != RID()) {
@@ -780,24 +801,35 @@ RID AccessibilityServerAccessKit::create_sub_text_edit_elements(const RID &p_par
 
 		text_elements.push_back(ae);
 
+		// Food Forest postmortem (task 0295, 2026-09-09): this trailing marker node
+		// is what AccessKit points a caret/selection at when a text field is empty
+		// (or at the very end of its content). accesskit_consumer's own text-position
+		// math (text.rs, to_global_utf16_index/to_global_usv_index) unconditionally
+		// unwraps every text-run's value while walking to the caret's target node --
+		// give it the same well-formed single-character marker + character metadata
+		// the !p_is_last_line branch already uses, and cache it (text_run_data_cached
+		// etc., AccessibilityElement's own fields) so _ensure_node can restore it if
+		// this element is ever rebuilt after its first successful push -- see
+		// _ensure_node's own comment for why a rebuild needs that cache at all.
 		ae->value = String();
-		if (!p_is_last_line) {
-			accesskit_node_set_value(ae->node, "\n");
+		accesskit_node_set_value(ae->node, "\n");
 
-			Vector<uint8_t> char_lengths;
-			Vector<float> char_positions;
-			Vector<float> char_widths;
-			char_lengths.push_back(1);
-			char_positions.push_back(0.0);
-			char_widths.push_back(1.0);
+		Vector<uint8_t> char_lengths;
+		Vector<float> char_positions;
+		Vector<float> char_widths;
+		char_lengths.push_back(1);
+		char_positions.push_back(0.0);
+		char_widths.push_back(1.0);
 
-			accesskit_node_set_character_lengths(ae->node, char_lengths.size(), char_lengths.ptr());
-			accesskit_node_set_character_positions(ae->node, char_positions.size(), char_positions.ptr());
-			accesskit_node_set_character_widths(ae->node, char_widths.size(), char_widths.ptr());
-		} else {
-			accesskit_node_set_value(ae->node, "");
-		}
+		accesskit_node_set_character_lengths(ae->node, char_lengths.size(), char_lengths.ptr());
+		accesskit_node_set_character_positions(ae->node, char_positions.size(), char_positions.ptr());
+		accesskit_node_set_character_widths(ae->node, char_widths.size(), char_widths.ptr());
 		accesskit_node_set_text_direction(ae->node, ACCESSKIT_TEXT_DIRECTION_LEFT_TO_RIGHT);
+		ae->text_run_data_cached = true;
+		ae->text_run_cached_value = "\n";
+		ae->text_run_cached_char_lengths = char_lengths;
+		ae->text_run_cached_char_positions = char_positions;
+		ae->text_run_cached_char_widths = char_widths;
 
 		accesskit_rect rect;
 		rect.x0 = run_off_x;
@@ -1044,6 +1076,24 @@ _FORCE_INLINE_ void AccessibilityServerAccessKit::_ensure_node(const RID &p_id, 
 #endif
 		if (!full_name.is_empty()) {
 			accesskit_node_set_label(p_ae->node, full_name.utf8().ptr());
+		}
+
+		// Food Forest postmortem (task 0295, 2026-09-09): confirmed live (rid rebuild
+		// counts logged and cross-checked against a role filter) that text-run elements
+		// built once by create_sub_text_edit_elements -- which, unlike an ordinary
+		// Control, never re-describes itself on every NOTIFICATION_ACCESSIBILITY_UPDATE
+		// pass -- can get re-queued and rebuilt bare here after their first successful
+		// push nulled `node` (ownership transferred to AccessKit). Re-apply the cached
+		// value/character metadata the same way `label` is re-applied above, or the
+		// rebuilt node silently loses the value accesskit_consumer's own text-position
+		// math (text.rs) unconditionally unwraps -- reliably crashing the process.
+		if (p_ae->text_run_data_cached) {
+			CharString utf8_value = p_ae->text_run_cached_value.utf8();
+			accesskit_node_set_value(p_ae->node, utf8_value.ptr());
+			accesskit_node_set_character_lengths(p_ae->node, p_ae->text_run_cached_char_lengths.size(), p_ae->text_run_cached_char_lengths.ptr());
+			accesskit_node_set_character_positions(p_ae->node, p_ae->text_run_cached_char_positions.size(), p_ae->text_run_cached_char_positions.ptr());
+			accesskit_node_set_character_widths(p_ae->node, p_ae->text_run_cached_char_widths.size(), p_ae->text_run_cached_char_widths.ptr());
+			accesskit_node_set_text_direction(p_ae->node, ACCESSKIT_TEXT_DIRECTION_LEFT_TO_RIGHT);
 		}
 	}
 }
@@ -2313,12 +2363,21 @@ jobject AccessibilityServerAccessKit::android_create_accessibility_node_info(JNI
 		}
 		return nullptr;
 	}
-	if (p_node_id > 1) {
-		MutexLock lock(*wd->android_id_mutex);
-		if (!wd->android_rids.has(p_node_id)) {
-			return nullptr;
-		}
-	}
+	// p_node_id here is Android's own virtual_view_id (see accesskit.h's own
+	// parameter name), not our accesskit_node_id -- AccessKit's Android adapter
+	// owns and lazily allocates that id space itself (NodeIdMap::get_or_create_
+	// java_id in its upstream adapters/android/src/util.rs), independently of
+	// our own android_rids/android_virtual_ids maps (which track our own
+	// accesskit_node_id space, used only for accesskit_tree_update_push_node
+	// and for translating AccessKit-space callbacks like _android_action_
+	// handler's target_node back to a RID). A pre-check against android_rids
+	// here was comparing a virtual_view_id against the wrong id space: it
+	// happened to pass for ids that coincidentally existed as keys in our own
+	// map and incorrectly rejected everything else, which is why newly added
+	// controls stopped being discoverable after a screen swap even though the
+	// engine had correctly built and declared every one of them (Food Forest
+	// task 0295 postmortem, 2026-09-09). The adapter call below already
+	// resolves virtual_view_id correctly on its own; no pre-check is needed.
 	jobject node_info = accesskit_android_adapter_create_accessibility_node_info(
 		wd->adapter, _android_activation_handler, (void *)(size_t)p_window_id,
 		p_env, p_host, p_node_id);

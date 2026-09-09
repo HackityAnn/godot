@@ -64,6 +64,25 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 
 		accesskit_role role = ACCESSKIT_ROLE_UNKNOWN;
 		accesskit_node *node = nullptr;
+
+		// Food Forest postmortem (task 0295, 2026-09-09): accesskit_tree_update_push_node
+		// consumes the node it's given (ownership transfers to AccessKit), so callers
+		// correctly null `node` right after a successful push. But _ensure_node's only
+		// signal for "does this need building" is `!node` -- indistinguishable from
+		// "never built at all". If an element built once by create_sub_text_edit_elements
+		// (a synthetic text-run that, unlike an ordinary Control, never re-describes
+		// itself on every NOTIFICATION_ACCESSIBILITY_UPDATE pass) is ever re-queued for a
+		// later pass, _ensure_node rebuilds a bare node with only the label re-applied --
+		// silently dropping value/character metadata, which accesskit_consumer's own
+		// text-position math (text.rs) unconditionally unwraps. Reliably reproduced this
+		// crashing the whole process the moment anything needed that position. Cache what
+		// a rebuilt text-run needs to stay valid, the same way `name`/`accessibility_id`
+		// are already cached and re-applied as `label` below.
+		bool text_run_data_cached = false;
+		String text_run_cached_value;
+		Vector<uint8_t> text_run_cached_char_lengths;
+		Vector<float> text_run_cached_char_positions;
+		Vector<float> text_run_cached_char_widths;
 	};
 	mutable RID_PtrOwner<AccessibilityElement> rid_owner{ 65536, 1048576 };
 

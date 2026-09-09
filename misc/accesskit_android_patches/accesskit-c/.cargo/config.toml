@@ -1,0 +1,8 @@
+[target.'cfg(target_vendor = "apple")']
+rustflags = [
+  "-C", "link-arg=-Wl,-install_name,@rpath/libaccesskit.dylib",
+]
+
+[target.x86_64-linux-android]
+ar = "llvm-ar"
+linker = "x86_64-linux-android24-clang"

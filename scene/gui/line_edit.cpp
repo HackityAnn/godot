@@ -1201,7 +1201,10 @@ void LineEdit::_accessibility_action_replace_selected(const Variant &p_data) {
 
 void LineEdit::_accessibility_action_set_value(const Variant &p_data) {
 	String new_text = p_data;
-	set_text(new_text);
+	// This is a user-originated accessibility edit. Unlike the public
+	// set_text() API, it must emit text_changed so application UI and its
+	// accessibility snapshot observe the replacement atomically.
+	_set_text(new_text, true);
 }
 
 void LineEdit::_accessibility_action_menu(const Variant &p_data) {
@@ -1252,6 +1255,10 @@ void LineEdit::_notification(int p_what) {
 				AccessibilityServer::get_singleton()->update_set_placeholder(ae, atr(placeholder));
 			}
 			AccessibilityServer::get_singleton()->update_set_flag(ae, AccessibilityServerEnums::AccessibilityFlags::FLAG_READONLY, !editable);
+			// Android exposes ACTION_SET_TEXT only for nodes with a text value.
+			// Keep the editable value in the AccessKit snapshot as well as the
+			// visual LineEdit state so platform adapters can advertise that action.
+			AccessibilityServer::get_singleton()->update_set_value(ae, text);
 
 			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_SET_TEXT_SELECTION, callable_mp(this, &LineEdit::_accessibility_action_set_selection));
 			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_REPLACE_SELECTED_TEXT, callable_mp(this, &LineEdit::_accessibility_action_replace_selected));
@@ -1322,8 +1329,26 @@ void LineEdit::_notification(int p_what) {
 
 			float text_off_x = x_ofs + scroll_offset;
 
-			if (accessibility_text_root_element.is_null()) {
+			// Food Forest postmortem (task 0295, 2026-09-09): rebuild, not just create-
+			// once. The old `if (is_null())` guard built this element exactly once, for
+			// whichever using_placeholder state happened to be true on the FIRST
+			// NOTIFICATION_ACCESSIBILITY_UPDATE -- typically true (empty field). When
+			// using_placeholder was true, this element was built with RID() (no text
+			// value attached), and the guard then permanently prevented ever rebuilding
+			// it, even once the field held real text. AccessKit's own text-selection-
+			// change handling (accesskit_consumer::text::to_global_utf16_index(), called
+			// while computing a caret-move event as soon as the user types anything)
+			// unconditionally unwraps every text-run node's value; a stale placeholder
+			// text-run with no value panics the whole process -- reliably reproduced
+			// crashing the app on Android the moment text was typed into a field that
+			// started empty. Rebuild whenever the placeholder/real-text state changes,
+			// not only on first creation.
+			if (accessibility_text_root_element.is_null() || accessibility_text_root_was_placeholder != using_placeholder) {
+				if (accessibility_text_root_element.is_valid()) {
+					AccessibilityServer::get_singleton()->free_element(accessibility_text_root_element);
+				}
 				accessibility_text_root_element = AccessibilityServer::get_singleton()->create_sub_text_edit_elements(ae, using_placeholder ? RID() : text_rid, text_height, -1, true);
+				accessibility_text_root_was_placeholder = using_placeholder;
 			}
 
 			Transform2D text_xform;

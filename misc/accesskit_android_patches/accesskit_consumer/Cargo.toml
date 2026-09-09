@@ -1,0 +1,15 @@
+[package]
+name = "accesskit_consumer"
+version = "0.39.0"
+authors = ["The AccessKit contributors"]
+license = "MIT OR Apache-2.0"
+description = "AccessKit consumer library (internal)"
+categories = ["gui", "accessibility"]
+keywords = ["gui", "ui", "accessibility"]
+repository = "https://github.com/AccessKit/accesskit"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+accesskit = "0.25.0"
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }

@@ -122,6 +122,10 @@ private:
 
 	RID text_rid;
 	RID accessibility_text_root_element;
+	// Tracks whether accessibility_text_root_element was built for the placeholder
+	// state (RID(), no text value) or the real text_rid -- see its own build site
+	// in _notification(NOTIFICATION_ACCESSIBILITY_UPDATE) for why this matters.
+	bool accessibility_text_root_was_placeholder = true;
 	float full_width = 0.0;
 
 	bool selecting_enabled = true;

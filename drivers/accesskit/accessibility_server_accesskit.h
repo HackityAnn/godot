@@ -33,6 +33,7 @@
 #ifdef ACCESSKIT_ENABLED
 
 #include "core/os/mutex.h"
+#include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "servers/display/accessibility_server.h"
 
@@ -118,10 +119,33 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 		HashMap<RID, int32_t> android_virtual_ids;
 		HashMap<int32_t, RID> android_rids;
 		int32_t android_next_virtual_id = 2; // Virtual ID 0 is reserved; the window root is 1.
-		// Tree-update events: owned by the engine thread, exchanged in
-		// update_if_active().  The Java bridge raises them via
-		// android_flush_events() before the next engine update boundary.
-		std::atomic<accesskit_android_queued_events *> *android_queued_events = nullptr;
+		// Tree-update events: produced by the engine thread in update_if_active(),
+		// drained and raised by the Java bridge in android_flush_events().
+		//
+		// A real FIFO queue, not a single atomic slot -- Task 0295 postmortem
+		// (Food Forest, 2026-09-09): the previous single-slot std::atomic exchange
+		// silently DROPPED (never raised, never freed -- accesskit_android_queued_
+		// events has no free function, only _raise consumes it) any batch still
+		// pending when a newer one arrived before the Java-side flush timer caught
+		// up. accesskit_android_queued_events_raise is what actually tells Android
+		// "the tree changed, re-query" -- a dropped batch's tree DATA was still
+		// correctly built and present in AccessKit's own internal adapter state
+        // (confirmed live: engine-side tracing showed every node correctly declared
+		// every time), but the NOTIFICATION that would make Android re-walk the
+		// tree and discover it was gone. Reproduced concretely on a login->register
+		// screen swap: two update_if_active passes landed 20ms apart (well inside
+		// one throttled flush interval); the first batch -- the one whose raise
+		// would have told Android the login screen's old children were replaced by
+		// the register screen's new ones -- was silently dropped, and Android's
+		// AccessibilityNodePrefetcher kept re-querying the old (now-freed) ids
+		// forever, never discovering the new (correctly built) tree at all.
+		// android_events_mutex guards this vector; the engine thread appends under
+		// lock in update_if_active(), the UI thread drains the whole thing under
+		// lock (swapping in an empty vector, raising every entry after releasing
+		// the lock -- raising is not itself safe to hold this lock across, it
+		// re-enters JNI) in android_flush_events().
+		Mutex *android_events_mutex = nullptr;
+		LocalVector<accesskit_android_queued_events *> android_queued_events_queue;
 		// Action-result events: owned by the Java UI thread, written in
 		// android_perform_action()/android_hover_event() and flushed in
 		// android_flush_events().  The engine thread never touches this

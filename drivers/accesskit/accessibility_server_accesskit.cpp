@@ -94,7 +94,7 @@ bool AccessibilityServerAccessKit::window_create(DisplayServerEnums::WindowID p_
 	wd.android_id_mutex = memnew(Mutex);
 	wd.android_virtual_ids.insert(wd.root_id, 1);
 	wd.android_rids.insert(1, wd.root_id);
-	wd.android_queued_events = memnew(std::atomic<accesskit_android_queued_events *>(nullptr));
+	wd.android_events_mutex = memnew(Mutex);
 	wd.android_java_action_events = memnew(std::atomic<accesskit_android_queued_events *>(nullptr));
 	wd.android_initial_tree_update = memnew(std::atomic<accesskit_tree_update *>(nullptr));
 #endif
@@ -130,15 +130,23 @@ void AccessibilityServerAccessKit::window_destroy(DisplayServerEnums::WindowID p
 	// Queued events can only be consumed by queued_events_raise() with a live
 	// Android View and JNIEnv on the UI thread. The Java bridge flushes before
 	// it detaches; do not invoke the JNI-only AccessKit entry point here on the
-	// engine thread during shutdown.
-	wd->android_queued_events->exchange(nullptr, std::memory_order_acq_rel);
+	// engine thread during shutdown. Whatever is still queued at this point is
+	// dropped (never raised, never freed -- there is no free function, only
+	// _raise consumes one) the same way the single-slot design already accepted
+	// losing an unconsumed batch at shutdown; only mid-lifetime drops (the
+	// single-slot exchange's actual bug, see android_queued_events_queue's own
+	// comment) were the problem this queue fixes.
+	{
+		MutexLock events_lock(*wd->android_events_mutex);
+		wd->android_queued_events_queue.clear();
+	}
 	wd->android_java_action_events->exchange(nullptr, std::memory_order_acq_rel);
 	accesskit_tree_update *initial_tree_update =
 		wd->android_initial_tree_update->exchange(nullptr, std::memory_order_acq_rel);
 	if (initial_tree_update) {
 		accesskit_tree_update_free(initial_tree_update);
 	}
-	memdelete(wd->android_queued_events);
+	memdelete(wd->android_events_mutex);
 	memdelete(wd->android_java_action_events);
 	memdelete(wd->android_initial_tree_update);
 	accesskit_android_adapter_free(wd->adapter);
@@ -988,12 +996,14 @@ void AccessibilityServerAccessKit::update_if_active(const Callable &p_callable) 
 				accesskit_android_adapter_update_if_active(
 					window.value.adapter, _accessibility_build_tree_update, (void *)(size_t)window.key);
 			if (queued_events) {
-				accesskit_android_queued_events *prev =
-					window.value.android_queued_events->exchange(queued_events, std::memory_order_acq_rel);
-				// prev, if non-null, is a tree-update batch that the Java bridge
-				// has not yet flushed. The new snapshot (queued_events) supersedes
-				// it, so we drop prev without raising — the bridge will deliver
-				// queued_events on the next flush, which is the freshest tree.
+				// Append, don't replace: see android_queued_events_queue's own comment
+				// (WindowData, this file's header) for why a single-slot exchange here
+				// silently dropped whichever batch the Java bridge hadn't flushed yet
+				// -- losing that batch's "tree changed" notification to Android even
+				// though its data had already landed correctly in AccessKit's adapter
+				// state. android_flush_events() drains and raises every entry, in order.
+				MutexLock events_lock(*window.value.android_events_mutex);
+				window.value.android_queued_events_queue.push_back(queued_events);
 			}
 		}
 #endif
@@ -2431,9 +2441,18 @@ bool AccessibilityServerAccessKit::android_flush_events(JNIEnv *p_env, jobject p
 		return false;
 	}
 	bool raised = false;
-	accesskit_android_queued_events *tree_events =
-		wd->android_queued_events->exchange(nullptr, std::memory_order_acq_rel);
-	if (tree_events) {
+	// Drain the whole queue under lock, then raise every entry after releasing it --
+	// accesskit_android_queued_events_raise re-enters JNI (see WindowData::
+	// android_queued_events_queue's own comment for why this is a queue, not a
+	// single slot), which must not happen while holding a lock a different thread
+	// might need. A local LocalVector swap keeps the critical section trivial.
+	LocalVector<accesskit_android_queued_events *> pending_tree_events;
+	{
+		MutexLock events_lock(*wd->android_events_mutex);
+		pending_tree_events = wd->android_queued_events_queue;
+		wd->android_queued_events_queue.clear();
+	}
+	for (accesskit_android_queued_events *tree_events : pending_tree_events) {
 		accesskit_android_queued_events_raise(tree_events, p_env, p_host);
 		raised = true;
 	}

@@ -1518,11 +1518,35 @@ RID Window::get_accessibility_element() const {
 }
 
 RID Window::get_focused_accessibility_element() const {
-	if (window_id == DisplayServerEnums::MAIN_WINDOW_ID) {
-		if (get_child_count() > 0) {
-			return get_child(0)->get_focused_accessibility_element(); // Try scene tree root node.
-		}
-	}
+	// Task 0295 postmortem (Food Forest, 2026-09-09): this used to unconditionally
+	// fall back to get_child(0)->get_focused_accessibility_element() when
+	// window_id == MAIN_WINDOW_ID, on the assumption that child 0 is "the scene
+	// tree root node". That assumption only holds in a project with no autoloads --
+	// any project that has one (i.e. nearly all of them) registers its autoloads as
+	// children of the main window BEFORE the main scene loads, so child 0 was
+	// actually the first autoload: a plain, non-visual Node, not a Control, with no
+	// coherent on-screen position. When nothing had real GUI focus (the ordinary
+	// state right after a screen swap, before the user has clicked into anything),
+	// that fallback made the autoload the accessibility-focused element -- confirmed
+	// live via a raw `adb shell uiautomator dump` showing a focused node whose
+	// content-desc matched an autoload's name, bounds [0,0][0,0].
+	//
+	// A get_current_scene()->get_focused_accessibility_element() replacement was
+	// tried and reverted: it hung `uiautomator dump` indefinitely against a real
+	// device (confirmed via a clean A/B reinstall on the same emulator instance --
+	// not a coincidence, not emulator staleness). This call runs from
+	// _update_accessibility_focus, itself invoked from inside the accessibility
+	// flush machinery, likely off the thread GDScript virtual dispatch on an actual
+	// user scene node expects -- probably the same "!Thread::is_main_thread()"
+	// class of hazard this codebase already prints ERR_FAIL_COND spam for
+	// elsewhere (core/object/gdtype.cpp), just deadlocking here instead of merely
+	// failing loudly. Rather than guess at another specific node with the same
+	// share of risk, fall through to the plain Node implementation below: no
+	// script dispatch on this Window itself, so it resolves via
+	// Window::get_accessibility_element() to the window's own root element --
+	// "the window itself is focused" is a legitimate, safe, generic accessibility
+	// state when nothing more specific is, unlike an arbitrary autoload -- until a
+	// real per-screen fix here can be verified not to touch that boundary.
 	return Node::get_focused_accessibility_element();
 }
 

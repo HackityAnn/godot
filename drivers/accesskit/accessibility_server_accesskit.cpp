@@ -57,6 +57,7 @@ _FORCE_INLINE_ accesskit_action AccessibilityServerAccessKit::_accessibility_act
 accesskit_node_id AccessibilityServerAccessKit::_platform_node_id(WindowData *p_wd, const RID &p_rid) {
 #ifdef ANDROID_ENABLED
 	if (p_wd && p_wd->adapter) {
+		MutexLock lock(*p_wd->android_id_mutex);
 		if (const int32_t *id = p_wd->android_virtual_ids.getptr(p_rid)) {
 			return static_cast<accesskit_node_id>(*id);
 		}
@@ -90,6 +91,7 @@ bool AccessibilityServerAccessKit::window_create(DisplayServerEnums::WindowID p_
 #endif
 #ifdef ANDROID_ENABLED
 	wd.adapter = accesskit_android_adapter_new();
+	wd.android_id_mutex = memnew(Mutex);
 	wd.android_virtual_ids.insert(wd.root_id, 1);
 	wd.android_rids.insert(1, wd.root_id);
 	wd.android_queued_events = memnew(std::atomic<accesskit_android_queued_events *>(nullptr));
@@ -141,7 +143,13 @@ void AccessibilityServerAccessKit::window_destroy(DisplayServerEnums::WindowID p
 	memdelete(wd->android_initial_tree_update);
 	accesskit_android_adapter_free(wd->adapter);
 #endif
+	// free_element(wd->root_id) below recurses through every remaining element
+	// (_free_recursive) and, on Android, locks android_id_mutex per element to
+	// keep the id maps in lockstep -- it must stay alive until that finishes.
 	free_element(wd->root_id);
+#ifdef ANDROID_ENABLED
+	memdelete(wd->android_id_mutex);
+#endif
 
 	windows.erase(p_window_id);
 }
@@ -807,6 +815,7 @@ void AccessibilityServerAccessKit::_free_recursive(WindowData *p_wd, const RID &
 	// identity maps in lockstep with the RID owner so that request is rejected
 	// instead of being forwarded to AccessKit with a dangling node ID.
 	if (p_wd) {
+		MutexLock lock(*p_wd->android_id_mutex);
 		if (const int32_t *virtual_id = p_wd->android_virtual_ids.getptr(p_id)) {
 			p_wd->android_rids.erase(*virtual_id);
 			p_wd->android_virtual_ids.erase(p_id);
@@ -1185,6 +1194,29 @@ void AccessibilityServerAccessKit::update_add_child(const RID &p_id, const RID &
 	ERR_FAIL_NULL(other_ae);
 	ERR_FAIL_COND(other_ae->window_id != ae->window_id);
 	_ensure_node(p_id, ae);
+
+	// _ensure_node on the child too, not just the parent: this is the generic path
+	// Node::_notification's NOTIFICATION_ACCESSIBILITY_UPDATE handler uses for every
+	// parent-child link (scene/main/node.cpp), and it calls this once per queued child
+	// using get_accessibility_element() -- which lazily create_element()s a brand-new,
+	// still-nodeless element for a child that has never itself been queued for an
+	// accessibility update. Node::_notification only dispatches
+	// NOTIFICATION_ACCESSIBILITY_UPDATE to nodes actually present in
+	// SceneTree::accessibility_change_queue (scene_tree.cpp's
+	// _process_accessibility_changes), not recursively to every descendant of a queued
+	// node -- so a brand-new child can be declared as this parent's child here while its
+	// own node is never independently built or pushed anywhere this pass. Without this
+	// call, _accessibility_build_tree_update's `if (ae && ae->node)` guard (this file,
+	// below) silently skips such a child, and the parent still lists its platform id as
+	// a child in the tree_update it does push -- producing exactly the AccessKit
+	// TreeUpdate-validation panic this fixes: "nodes include N children ids which are
+	// neither in the current tree nor the ID of another node from the update" (confirmed
+	// live, Android API 34/36 alike: a native SIGABRT inside
+	// accesskit_android_adapter_create_accessibility_node_info, deterministic, first
+	// reproduced on Food Forest's login/register screen transition). A no-op when the
+	// child already has a node (the overwhelmingly common case, since most children are
+	// independently queued too) -- _ensure_node only acts when p_ae->node is still null.
+	_ensure_node(p_child_id, other_ae);
 
 	accesskit_node_push_child(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_child_id));
 }
@@ -2132,16 +2164,23 @@ void AccessibilityServerAccessKit::_android_action_handler(
 	if (!srv) {
 		return;
 	}
-	const RID *mapped_rid = nullptr;
+	RID mapped_rid;
+	bool found = false;
 	DisplayServerEnums::WindowID window_id = DisplayServerEnums::INVALID_WINDOW_ID;
 	for (KeyValue<DisplayServerEnums::WindowID, WindowData> &window : srv->windows) {
-		mapped_rid = window.value.android_rids.getptr(static_cast<int32_t>(p_request->target_node));
-		if (mapped_rid) {
+		// Copy the RID out while still holding android_id_mutex -- a raw getptr()
+		// result must not outlive the lock that makes reading it safe against a
+		// concurrent _platform_node_id()/_free_recursive() insert/erase on the
+		// same map (see WindowData::android_id_mutex's own comment).
+		MutexLock lock(*window.value.android_id_mutex);
+		if (const RID *ptr = window.value.android_rids.getptr(static_cast<int32_t>(p_request->target_node))) {
+			mapped_rid = *ptr;
+			found = true;
 			window_id = window.key;
 			break;
 		}
 	}
-	if (!mapped_rid) {
+	if (!found) {
 		return;
 	}
 
@@ -2150,7 +2189,7 @@ void AccessibilityServerAccessKit::_android_action_handler(
 	// target and reuse that path so SET_VALUE and scroll action payloads are
 	// preserved and all callbacks remain deferred to the engine thread.
 	accesskit_action_request request = *p_request;
-	request.target_node = mapped_rid->get_id();
+	request.target_node = mapped_rid.get_id();
 	_accessibility_action_callback(&request, (void *)(size_t)window_id);
 }
 
@@ -2177,8 +2216,11 @@ jobject AccessibilityServerAccessKit::android_create_accessibility_node_info(JNI
 		}
 		return nullptr;
 	}
-	if (p_node_id > 1 && !wd->android_rids.has(p_node_id)) {
-		return nullptr;
+	if (p_node_id > 1) {
+		MutexLock lock(*wd->android_id_mutex);
+		if (!wd->android_rids.has(p_node_id)) {
+			return nullptr;
+		}
 	}
 	jobject node_info = accesskit_android_adapter_create_accessibility_node_info(
 		wd->adapter, _android_activation_handler, (void *)(size_t)p_window_id,
@@ -2248,11 +2290,16 @@ bool AccessibilityServerAccessKit::android_perform_set_text_action(JNIEnv *p_env
 	if (!wd || !wd->adapter) {
 		return false;
 	}
-	const RID *rid = wd->android_rids.getptr(p_node_id);
-	if (!rid) {
-		return false;
+	RID rid;
+	{
+		MutexLock lock(*wd->android_id_mutex);
+		const RID *ptr = wd->android_rids.getptr(p_node_id);
+		if (!ptr) {
+			return false;
+		}
+		rid = *ptr;
 	}
-	AccessibilityElement *element = srv->rid_owner.get_or_null(*rid);
+	AccessibilityElement *element = srv->rid_owner.get_or_null(rid);
 	if (!element) {
 		return false;
 	}
@@ -2360,11 +2407,15 @@ void AccessibilityServerAccessKit::android_set_node_view_id_resource_name(JNIEnv
 	// The adapter returns platform node IDs assigned during tree construction.
 	// Do not apply a +1 offset fallback: it aliases dynamic dialog roots to
 	// the next static control, breaking stable-ID resolution for dialogs.
-	const RID *mapped_rid = wd->android_rids.getptr(p_node_id);
-	if (!mapped_rid) {
-		return;
+	RID rid;
+	{
+		MutexLock lock(*wd->android_id_mutex);
+		const RID *mapped_rid = wd->android_rids.getptr(p_node_id);
+		if (!mapped_rid) {
+			return;
+		}
+		rid = *mapped_rid;
 	}
-	RID rid = *mapped_rid;
 	AccessibilityElement *ae = srv->rid_owner.get_or_null(rid);
 	if (!ae || ae->accessibility_id.is_empty()) {
 		return;

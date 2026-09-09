@@ -32,10 +32,15 @@
 
 #ifdef ACCESSKIT_ENABLED
 
+#include "core/os/mutex.h"
 #include "core/templates/rid_owner.h"
 #include "servers/display/accessibility_server.h"
 
 #include <accesskit.h>
+
+#ifdef ANDROID_ENABLED
+#include <jni.h>
+#endif
 
 class AccessibilityServerAccessKit : public AccessibilityServer {
 	GDSOFTCLASS(AccessibilityServerAccessKit, AccessibilityServer);
@@ -52,6 +57,7 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 		Variant meta;
 		String name;
 		String name_extra_info;
+		String accessibility_id;
 		Variant value;
 		int64_t flags = 0;
 
@@ -78,6 +84,56 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 		Callable activate;
 		Callable deactivate;
 		bool activated = false;
+	#ifdef ANDROID_ENABLED
+		accesskit_android_adapter *adapter = nullptr;
+		// Android virtual-view IDs are signed 32-bit values, while Godot RIDs
+		// encode their owner in the upper bits. Keep a per-window stable mapping
+		// instead of truncating RIDs at the JNI boundary.
+		//
+		// Unlike every other cross-thread field in this struct, these two maps are
+		// genuinely read AND written from both threads -- the engine thread inserts
+		// new entries in _platform_node_id() while building a tree update, and the
+		// UI thread reads them synchronously in every JNI entry point
+		// (android_create_accessibility_node_info/_find_focus/_perform_action) to
+		// translate a platform id back to a RID before that entry point can even
+		// check whether the id is still live. That doesn't fit the atomic-handoff
+		// pattern the rest of this struct uses (there is no single "complete
+		// snapshot" moment to hand off -- either side can need to resolve an id at
+		// any time), so it gets its own mutex instead. Confirmed live (2026-09-08,
+		// task 0295/Food Forest postmortem): unguarded concurrent access here
+		// produced a real, if narrow-timing-window, AccessKit TreeUpdate validation
+		// panic ("nodes include N children ids which are neither in the current
+		// tree nor... this update") -- reproduced deterministically across many
+		// runs, then stopped reproducing across further runs once diagnostic
+		// logging (incidentally adding I/O-induced thread yields) shifted the
+		// interleaving, which is the signature of an unsynchronized data race, not
+		// a logic bug in the tree-update construction itself.
+		// Pointer, not a value member: WindowData lives in a HashMap<WindowID,
+		// WindowData> (this file's `windows`), which needs WindowData to stay
+		// copyable/movable the way the std::atomic<T *> fields just above already
+		// forced it to be. A Mutex isn't (its underlying std::recursive_mutex has
+		// an explicitly deleted copy constructor), so it gets the same
+		// memnew/memdelete-at-window-create/destroy treatment as those atomics.
+		Mutex *android_id_mutex = nullptr;
+		HashMap<RID, int32_t> android_virtual_ids;
+		HashMap<int32_t, RID> android_rids;
+		int32_t android_next_virtual_id = 2; // Virtual ID 0 is reserved; the window root is 1.
+		// Tree-update events: owned by the engine thread, exchanged in
+		// update_if_active().  The Java bridge raises them via
+		// android_flush_events() before the next engine update boundary.
+		std::atomic<accesskit_android_queued_events *> *android_queued_events = nullptr;
+		// Action-result events: owned by the Java UI thread, written in
+		// android_perform_action()/android_hover_event() and flushed in
+		// android_flush_events().  The engine thread never touches this
+		// field — it exists only so that action-result events are not
+		// accidentally overwritten by update_if_active()'s exchange.
+		std::atomic<accesskit_android_queued_events *> *android_java_action_events = nullptr;
+		// The complete initial tree is built on the engine thread, then handed
+		// to the Android adapter exactly once from its UI-thread activation
+		// callback. The callback must never inspect WindowData::update or nodes.
+		std::atomic<accesskit_tree_update *> *android_initial_tree_update = nullptr;
+		bool android_initial_population_deferred = false;
+#endif
 	};
 
 	RID focus;
@@ -89,6 +145,7 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 
 	_FORCE_INLINE_ accesskit_role _accessibility_role(AccessibilityServerEnums::AccessibilityRole p_role) const;
 	_FORCE_INLINE_ accesskit_action _accessibility_action(AccessibilityServerEnums::AccessibilityAction p_action) const;
+	accesskit_node_id _platform_node_id(WindowData *p_wd, const RID &p_rid);
 
 	void _free_recursive(WindowData *p_wd, const RID &p_id);
 	_FORCE_INLINE_ void _ensure_node(const RID &p_id, AccessibilityElement *p_ae);
@@ -97,6 +154,12 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 	static accesskit_tree_update *_accessibility_initial_tree_update_callback(void *p_user_data);
 	static void _accessibility_deactivation_callback(void *p_user_data);
 	static accesskit_tree_update *_accessibility_build_tree_update(void *p_user_data);
+
+#ifdef ANDROID_ENABLED
+	static accesskit_tree_update *_android_activation_handler(void *p_user_data);
+	static void _android_action_handler(struct accesskit_action_request *p_request,
+		void *p_user_data);
+#endif
 
 	bool in_accessibility_update = false;
 	Callable update_cb;
@@ -126,12 +189,14 @@ public:
 	void set_window_callbacks(DisplayServerEnums::WindowID p_window_id, const Callable &p_activate_callable, const Callable &p_deativate_callable) override;
 	void window_activation_completed(DisplayServerEnums::WindowID p_window_id) override;
 	void window_deactivation_completed(DisplayServerEnums::WindowID p_window_id) override;
+	void window_initial_populate(DisplayServerEnums::WindowID p_window_id) override;
 
 	void update_set_role(const RID &p_id, AccessibilityServerEnums::AccessibilityRole p_role) override;
 	void update_set_name(const RID &p_id, const String &p_name) override;
 	void update_set_braille_label(const RID &p_id, const String &p_name) override;
 	void update_set_braille_role_description(const RID &p_id, const String &p_description) override;
 	void update_set_extra_info(const RID &p_id, const String &p_name_extra_info) override;
+	void update_set_accessibility_id(const RID &p_id, const String &p_id_name) override;
 	void update_set_description(const RID &p_id, const String &p_description) override;
 	void update_set_value(const RID &p_id, const String &p_value) override;
 	void update_set_tooltip(const RID &p_id, const String &p_tooltip) override;
@@ -191,10 +256,24 @@ public:
 	void update_set_background_color(const RID &p_id, const Color &p_color) override;
 	void update_set_foreground_color(const RID &p_id, const Color &p_color) override;
 
+#ifdef ANDROID_ENABLED
+	// JNI-facing operations exposed to the Android bridge.
+	static jobject android_create_accessibility_node_info(JNIEnv *p_env, jobject p_host, jint p_node_id, jint p_window_id);
+	static jobject android_find_focus(JNIEnv *p_env, jobject p_host, jint p_focus_type, jint p_window_id);
+	static void android_perform_action(JNIEnv *p_env, jobject p_host, jint p_node_id, jint p_android_action, jobject p_android_args, jint p_window_id);
+	static bool android_perform_set_text_action(JNIEnv *p_env, jobject p_host, jint p_node_id, jstring p_text, jint p_window_id);
+	static void android_hover_event(JNIEnv *p_env, jobject p_host, jint p_action, jfloat p_x, jfloat p_y, jint p_window_id);
+	static bool android_flush_events(JNIEnv *p_env, jobject p_host, jint p_window_id);
+	static void android_set_node_view_id_resource_name(JNIEnv *p_env, jobject p_host, jobject p_node_info, jint p_node_id, jint p_window_id);
+#endif
+
 	static void register_create_func();
 
 	AccessibilityServerAccessKit();
 	~AccessibilityServerAccessKit();
+
+private:
+	static void _node_recursive_queue_accessibility_update(class Node *p_node);
 };
 
 #endif // ACCESSKIT_ENABLED

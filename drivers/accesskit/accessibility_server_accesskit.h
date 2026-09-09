@@ -146,6 +146,28 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 		// re-enters JNI) in android_flush_events().
 		Mutex *android_events_mutex = nullptr;
 		LocalVector<accesskit_android_queued_events *> android_queued_events_queue;
+		// Task 0295 postmortem continued (Food Forest, 2026-09-09): every id
+		// whose ae->children gained a genuinely-new entry during the current
+		// engine-thread pass (i.e. _ensure_node had to build that child's node
+		// this pass -- see _accessibility_build_tree_update's and
+		// window_initial_populate's own worklists). AccessKit's own Android
+		// adapter (confirmed via its upstream Rust source,
+		// adapters/android/src/adapter.rs's enqueue_window_content_changed) always
+		// raises TYPE_WINDOW_CONTENT_CHANGED scoped to HOST_VIEW_ID (-1), a
+		// synthetic wrapper root whose own reported children never change across
+		// an ordinary screen swap -- so Android's client never gets a reason to
+		// re-walk anything below it, no matter how much of the real tree changed.
+		// A single extra event scoped to our own window root (virtual id 1) was
+		// tried and made no observed difference either: that node's own children
+		// (top-level screens) may be equally static, with the real structural
+		// change further down (confirmed: VBoxContainer, not the window root,
+		// is what actually calls update_add_child for new fields). Recording
+		// every such parent here lets android_flush_events() report them to Java
+		// so it can fire one precisely-targeted event per dirty parent instead of
+		// guessing at a single fixed id. Guarded by android_events_mutex (shared
+		// with the events queue above -- both are drained together on flush, no
+		// need for a second lock).
+		HashSet<int32_t> android_dirty_container_ids;
 		// Action-result events: owned by the Java UI thread, written in
 		// android_perform_action()/android_hover_event() and flushed in
 		// android_flush_events().  The engine thread never touches this
@@ -288,6 +310,13 @@ public:
 	static bool android_perform_set_text_action(JNIEnv *p_env, jobject p_host, jint p_node_id, jstring p_text, jint p_window_id);
 	static void android_hover_event(JNIEnv *p_env, jobject p_host, jint p_action, jfloat p_x, jfloat p_y, jint p_window_id);
 	static bool android_flush_events(JNIEnv *p_env, jobject p_host, jint p_window_id);
+	// Task 0295 postmortem continued (Food Forest, 2026-09-09): see WindowData::
+	// android_dirty_container_ids' own comment. Returns the ids collected since
+	// the last call (an empty array if none), clearing the set. Called from Java
+	// right after android_flush_events() so it can fire one targeted
+	// TYPE_WINDOW_CONTENT_CHANGED per id -- AccessKit's own event, always scoped
+	// to HOST_VIEW_ID, isn't enough on its own (confirmed live).
+	static jintArray android_take_dirty_container_ids(JNIEnv *p_env, jint p_window_id);
 	static void android_set_node_view_id_resource_name(JNIEnv *p_env, jobject p_host, jobject p_node_info, jint p_node_id, jint p_window_id);
 #endif
 

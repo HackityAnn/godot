@@ -68,6 +68,12 @@
 #include <android/asset_manager_jni.h>
 #include <android/input.h>
 #include <android/native_window_jni.h>
+
+#ifdef ANDROID_ENABLED
+#ifdef ACCESSKIT_ENABLED
+#include "drivers/accesskit/accessibility_server_accesskit.h"
+#endif
+#endif
 #include <unistd.h>
 
 static JavaClassWrapper *java_class_wrapper = nullptr;
@@ -678,6 +684,10 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererResumed(JNI
 	if (os_android->get_main_loop()) {
 		os_android->get_main_loop()->notification(MainLoop::NOTIFICATION_APPLICATION_RESUMED);
 	}
+
+	if (DisplayServerAndroid *dsa = Object::cast_to<DisplayServerAndroid>(DisplayServer::get_singleton())) {
+		dsa->notify_application_resumed();
+	}
 }
 
 JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererPaused(JNIEnv *env, jclass clazz) {
@@ -765,4 +775,52 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onPictureInPictureMod
 		}
 	}
 }
+
+// --- Android accessibility bridge JNI methods ---
+
+#ifdef ANDROID_ENABLED
+#ifdef ACCESSKIT_ENABLED
+
+JNIEXPORT jobject JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidCreateAccessibilityNodeInfo(JNIEnv *env, jclass clazz, jobject p_host, jint p_window_id, jint p_node_id) {
+	return AccessibilityServerAccessKit::android_create_accessibility_node_info(
+		env, p_host, p_node_id, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT jobject JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidFindFocus(JNIEnv *env, jclass clazz, jobject p_host, jint p_focus_type, jint p_window_id) {
+	return AccessibilityServerAccessKit::android_find_focus(
+		env, p_host, p_focus_type, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT void JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidPerformAction(JNIEnv *env, jclass clazz, jobject p_host, jint p_node_id, jint p_android_action, jobject p_arguments, jint p_window_id) {
+	AccessibilityServerAccessKit::android_perform_action(
+		env, p_host, p_node_id, p_android_action, p_arguments, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidPerformSetTextAction(JNIEnv *env, jclass clazz, jobject p_host, jint p_node_id, jstring p_text, jint p_window_id) {
+	return AccessibilityServerAccessKit::android_perform_set_text_action(env, p_host, p_node_id, p_text, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT void JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidHoverEvent(JNIEnv *env, jclass clazz, jobject p_host, jint p_action, jfloat p_x, jfloat p_y, jint p_window_id) {
+	AccessibilityServerAccessKit::android_hover_event(
+		env, p_host, p_action, p_x, p_y, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidFlushEvents(JNIEnv *env, jclass clazz, jobject p_host, jint p_window_id) {
+	return AccessibilityServerAccessKit::android_flush_events(
+		env, p_host, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT jintArray JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidTakeDirtyContainerIds(JNIEnv *env, jclass clazz, jint p_window_id) {
+	return AccessibilityServerAccessKit::android_take_dirty_container_ids(
+		env, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+JNIEXPORT void JNICALL Java_org_godotengine_godot_AccessibilityServerAccessKit_androidSetNodeViewIdResourceName(JNIEnv *env, jclass clazz, jobject p_host, jobject p_node_info, jint p_node_id, jint p_window_id) {
+	AccessibilityServerAccessKit::android_set_node_view_id_resource_name(
+		env, p_host, p_node_info, p_node_id, static_cast<DisplayServerEnums::WindowID>(p_window_id));
+}
+
+#endif // ACCESSKIT_ENABLED
+#endif // ANDROID_ENABLED
+
 }

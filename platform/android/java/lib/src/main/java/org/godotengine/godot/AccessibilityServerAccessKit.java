@@ -147,6 +147,24 @@ public final class AccessibilityServerAccessKit {
 	);
 
 	/**
+	 * Returns the virtual ids of every container whose reported children gained
+	 * a genuinely new entry since the last call, clearing the underlying set on
+	 * the native side. Empty array if none.
+	 *
+	 * <p>Task 0295 postmortem (Food Forest, 2026-09-09): AccessKit's own Android
+	 * adapter always raises {@code TYPE_WINDOW_CONTENT_CHANGED} scoped to
+	 * {@code HOST_VIEW_ID} (-1), a synthetic wrapper root whose own reported
+	 * children never change across an ordinary screen swap -- confirmed live
+	 * (and against AccessKit's own upstream Rust source) that this alone never
+	 * gives Android's client a reason to re-walk anything below it. Call this
+	 * right after {@link #androidFlushEvents} and fire one explicit, precisely
+	 * targeted {@code TYPE_WINDOW_CONTENT_CHANGED} per returned id.</p>
+	 *
+	 * @param windowId the Godot window identifier.
+	 */
+	public static native int[] androidTakeDirtyContainerIds(int windowId);
+
+	/**
 	 * Sets the view ID resource name on an Android AccessibilityNodeInfo
 	 * based on the Control's accessibility_id property.
 	 *

@@ -288,7 +288,8 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_initial_tree
 
 	accesskit_tree_update *tree_update = accesskit_tree_update_with_capacity_and_focus(1, win_id);
 
-	accesskit_tree_update_set_tree(tree_update, accesskit_tree_new(win_id));
+	accesskit_tree_update_set_tree_info(tree_update, accesskit_tree_info_new(win_id));
+	accesskit_tree_update_set_tree_id(tree_update, ACCESSKIT_TREE_ID_ROOT);
 	accesskit_tree_update_push_node(tree_update, win_id, win_node);
 
 	print_verbose(vformat("Accessibility: window %d adapter activated.", window_id));
@@ -452,11 +453,13 @@ void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::W
 	accesskit_node_set_label(host_node, "Godot Engine");
 	accesskit_node_push_child(host_node, root_id);
 	initial_tree_update = accesskit_tree_update_with_capacity_and_focus(wd->update.size() + 1, root_id);
-	accesskit_tree_update_set_tree(initial_tree_update, accesskit_tree_new(0));
+	accesskit_tree_update_set_tree_info(initial_tree_update, accesskit_tree_info_new(0));
+	accesskit_tree_update_set_tree_id(initial_tree_update, ACCESSKIT_TREE_ID_ROOT);
 	accesskit_tree_update_push_node(initial_tree_update, 0, host_node);
 #else
 	initial_tree_update = accesskit_tree_update_with_capacity_and_focus(wd->update.size(), root_id);
-	accesskit_tree_update_set_tree(initial_tree_update, accesskit_tree_new(root_id));
+	accesskit_tree_update_set_tree_info(initial_tree_update, accesskit_tree_info_new(root_id));
+	accesskit_tree_update_set_tree_id(initial_tree_update, ACCESSKIT_TREE_ID_ROOT);
 #endif
 	// Same worklist treatment as _accessibility_build_tree_update's own loop, and for the
 	// identical reason (Task 0295 postmortem, 2026-09-09): this is a SEPARATE loop over
@@ -481,6 +484,12 @@ void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::W
 				if (child_element && !child_element->node) {
 					_ensure_node(child_rid, child_element);
 					initial_worklist.push_back(child_rid);
+#ifdef ANDROID_ENABLED
+					{
+						MutexLock dirty_lock(*wd->android_events_mutex);
+						wd->android_dirty_container_ids.insert((int32_t)_platform_node_id(wd, rid));
+					}
+#endif
 				}
 				accesskit_node_push_child(element->node, _platform_node_id(wd, child_rid));
 			}
@@ -957,6 +966,12 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 				if (child_ae && !child_ae->node) {
 					static_cast<AccessibilityServerAccessKit *>(get_singleton())->_ensure_node(child_rid, child_ae);
 					worklist.push_back(child_rid);
+#ifdef ANDROID_ENABLED
+					{
+						MutexLock dirty_lock(*wd.android_events_mutex);
+						wd.android_dirty_container_ids.insert((int32_t)static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, rid));
+					}
+#endif
 				}
 				accesskit_node_push_child(ae->node, static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, child_rid));
 			}
@@ -1281,7 +1296,23 @@ void AccessibilityServerAccessKit::update_add_child(const RID &p_id, const RID &
 	// reproduced on Food Forest's login/register screen transition). A no-op when the
 	// child already has a node (the overwhelmingly common case, since most children are
 	// independently queued too) -- _ensure_node only acts when p_ae->node is still null.
+#ifdef ANDROID_ENABLED
+	bool child_was_new = !other_ae->node;
+#endif
 	_ensure_node(p_child_id, other_ae);
+#ifdef ANDROID_ENABLED
+	if (child_was_new) {
+		// Task 0295 postmortem continued (Food Forest, 2026-09-09): see WindowData::
+		// android_dirty_container_ids' own comment. p_id (the parent, not p_child_id)
+		// is what needs a targeted content-changed event -- its own reported children
+		// just gained a genuinely new entry this pass.
+		WindowData *wd = windows.getptr(ae->window_id);
+		if (wd) {
+			MutexLock dirty_lock(*wd->android_events_mutex);
+			wd->android_dirty_container_ids.insert((int32_t)_platform_node_id(wd, p_id));
+		}
+	}
+#endif
 
 	accesskit_node_push_child(ae->node, _platform_node_id(windows.getptr(ae->window_id), p_child_id));
 }
@@ -2204,7 +2235,8 @@ accesskit_tree_update *
 	accesskit_node_set_busy(host_node);
 	accesskit_node_id root_id = srv->_platform_node_id(wd, wd->root_id);
 	tree_update = accesskit_tree_update_with_capacity_and_focus(2, 0);
-	accesskit_tree_update_set_tree(tree_update, accesskit_tree_new(0));
+	accesskit_tree_update_set_tree_info(tree_update, accesskit_tree_info_new(0));
+	accesskit_tree_update_set_tree_id(tree_update, ACCESSKIT_TREE_ID_ROOT);
 	// accesskit_tree_update_push_node() transfers host_node to the update.
 	// Link the Godot root before that transfer; otherwise the update contains
 	// node 1 without a parent, which violates AccessKit's tree invariant as
@@ -2463,6 +2495,34 @@ bool AccessibilityServerAccessKit::android_flush_events(JNIEnv *p_env, jobject p
 		raised = true;
 	}
 	return raised;
+}
+
+// JNI: see WindowData::android_dirty_container_ids' own comment. Called from Java
+// right after android_flush_events(); returns the ids collected since the last
+// call (an empty array if none) and clears the set.
+jintArray AccessibilityServerAccessKit::android_take_dirty_container_ids(JNIEnv *p_env, jint p_window_id) {
+	AccessibilityServerAccessKit *srv = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	if (!srv || !p_env) {
+		return p_env ? p_env->NewIntArray(0) : nullptr;
+	}
+	WindowData *wd = srv->windows.getptr(static_cast<DisplayServerEnums::WindowID>(p_window_id));
+	if (!wd) {
+		return p_env->NewIntArray(0);
+	}
+	LocalVector<int32_t> ids;
+	{
+		MutexLock dirty_lock(*wd->android_events_mutex);
+		ids.reserve(wd->android_dirty_container_ids.size());
+		for (const int32_t &id : wd->android_dirty_container_ids) {
+			ids.push_back(id);
+		}
+		wd->android_dirty_container_ids.clear();
+	}
+	jintArray result = p_env->NewIntArray((jsize)ids.size());
+	if (!ids.is_empty()) {
+		p_env->SetIntArrayRegion(result, 0, (jsize)ids.size(), reinterpret_cast<const jint *>(ids.ptr()));
+	}
+	return result;
 }
 
 // JNI: Set viewIdResourceName on a node info based on Control.accessibility_id.

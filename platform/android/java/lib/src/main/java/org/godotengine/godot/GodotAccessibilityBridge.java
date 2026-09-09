@@ -34,6 +34,7 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.view.View;
 import android.view.MotionEvent;
+import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
@@ -77,6 +78,26 @@ public class GodotAccessibilityBridge {
 	 * for {@code AccessibilityServer::window_create()}.</p>
 	 */
 	public static final int WINDOW_ID = 0;
+
+	/**
+	 * The Godot window's own root element's Android virtual id.
+	 *
+	 * <p>Task 0295 postmortem (Food Forest, 2026-09-09): confirmed via AccessKit's
+	 * own upstream Rust source (adapters/android/src/adapter.rs,
+	 * enqueue_window_content_changed) that its TYPE_WINDOW_CONTENT_CHANGED event
+	 * always targets HOST_VIEW_ID (-1) -- the adapter's own synthetic wrapper root,
+	 * not whatever node's subtree actually changed. Our own native side roots every
+	 * snapshot at that same synthetic id 0 -&gt; virtual 1 shape specifically so this
+	 * window's own root stays a stable child of it (window_initial_populate's own
+	 * comment, drivers/accesskit/accessibility_server_accesskit.cpp) -- which means
+	 * id -1's own reported children ([this id, 1]) never change across a screen
+	 * swap, so AccessKit's own event never gives Android a reason to think anything
+	 * below it needs re-walking, no matter how much of the actual visible tree
+	 * changed. Must match android_virtual_ids' own allocation in
+	 * AccessibilityServerAccessKit::window_create (that file), which reserves this
+	 * exact value for wd.root_id.</p>
+	 */
+	private static final int ROOT_VIRTUAL_VIEW_ID = 1;
 
 	/** The host view that owns this bridge. */
 	@NonNull
@@ -597,10 +618,51 @@ public class GodotAccessibilityBridge {
 			return false;
 		}
 		try {
-			return AccessibilityServerAccessKit.androidFlushEvents(hostView, WINDOW_ID);
+			boolean raised = AccessibilityServerAccessKit.androidFlushEvents(hostView, WINDOW_ID);
+			if (raised) {
+				sendContentChanged(ROOT_VIRTUAL_VIEW_ID);
+				for (int dirtyId : AccessibilityServerAccessKit.androidTakeDirtyContainerIds(WINDOW_ID)) {
+					sendContentChanged(dirtyId);
+				}
+			}
+			return raised;
 		} catch (LinkageError ignored) {
 			nativeBridgeAvailable = false;
 			return false;
 		}
+	}
+
+	/**
+	 * Explicit TYPE_WINDOW_CONTENT_CHANGED targeted at a specific virtual id,
+	 * sent alongside whatever AccessKit's own adapter already raised via
+	 * {@link #flushEvents}.
+	 *
+	 * <p>Task 0295 postmortem (Food Forest, 2026-09-09): see {@link #ROOT_VIRTUAL_VIEW_ID}'s
+	 * own doc comment for why AccessKit's own event (always scoped to HOST_VIEW_ID,
+	 * -1) is confirmed live to never give Android's own node-info cache a reason to
+	 * walk past this window's own root -- id -1's reported children never change.
+	 * {@link #flushEvents} calls this once for {@link #ROOT_VIRTUAL_VIEW_ID} and
+	 * once more for every id {@link AccessibilityServerAccessKit#androidTakeDirtyContainerIds}
+	 * reports -- the actual containers (e.g. a VBoxContainer) whose own reported
+	 * children just gained a genuinely new entry, which is the level a real
+	 * structural change was confirmed live to actually occur at, one or more
+	 * levels below this window's own permanently-static root. Mirrors the
+	 * construction AccessKit's own send_window_content_changed
+	 * (adapters/android/src/event.rs) uses internally, just targeted at a
+	 * specific id: obtain, setContentChangeTypes(SUBTREE), setSource(host, id),
+	 * then request delivery through the host's ViewParent (the same path
+	 * View.sendAccessibilityEvent(int) would use, but that convenience method has
+	 * no way to set a specific virtualDescendantId -- it always sources the event
+	 * to the host view's own top-level id).
+	 */
+	private void sendContentChanged(int virtualViewId) {
+		ViewParent parent = hostView.getParent();
+		if (parent == null) {
+			return;
+		}
+		AccessibilityEvent event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+		event.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+		event.setSource(hostView, virtualViewId);
+		parent.requestSendAccessibilityEvent(hostView, event);
 	}
 }

@@ -450,10 +450,30 @@ void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::W
 	initial_tree_update = accesskit_tree_update_with_capacity_and_focus(wd->update.size(), root_id);
 	accesskit_tree_update_set_tree(initial_tree_update, accesskit_tree_new(root_id));
 #endif
+	// Same worklist treatment as _accessibility_build_tree_update's own loop, and for the
+	// identical reason (Task 0295 postmortem, 2026-09-09): this is a SEPARATE loop over
+	// AccessibilityElement::children with its own unconditional accesskit_node_push_child
+	// -- fixing the ongoing-update path alone left this Android-only initial-population
+	// path with the same gap, which is exactly why the crash kept reproducing early
+	// (small node ids, first tree snapshot) and non-deterministically even after that fix.
+	// wd->update is a HashSet; snapshot into a plain, appendable LocalVector so a child
+	// newly _ensure_node'd here can be appended for its own turn without invalidating the
+	// iteration.
+	LocalVector<RID> initial_worklist;
+	initial_worklist.reserve(wd->update.size());
 	for (const RID &rid : wd->update) {
+		initial_worklist.push_back(rid);
+	}
+	for (uint32_t i = 0; i < initial_worklist.size(); i++) {
+		const RID &rid = initial_worklist[i];
 		AccessibilityElement *element = rid_owner.get_or_null(rid);
 		if (element && element->node) {
 			for (const RID &child_rid : element->children) {
+				AccessibilityElement *child_element = rid_owner.get_or_null(child_rid);
+				if (child_element && !child_element->node) {
+					_ensure_node(child_rid, child_element);
+					initial_worklist.push_back(child_rid);
+				}
 				accesskit_node_push_child(element->node, _platform_node_id(wd, child_rid));
 			}
 			accesskit_tree_update_push_node(initial_tree_update, _platform_node_id(wd, rid), element->node);
@@ -891,10 +911,45 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 		ac_focus = static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, static_cast<AccessibilityServerAccessKit *>(get_singleton())->focus);
 	}
 	accesskit_tree_update *tree_update = (update_size > 0) ? accesskit_tree_update_with_capacity_and_focus(update_size, ac_focus) : accesskit_tree_update_with_focus(ac_focus);
+
+	// Worklist, not a direct `for (const RID &rid : wd.update)`: wd.update is a
+	// HashSet, and the loop body below can grow it (via _ensure_node, when a child
+	// pulled in through ae->children turns out not to have a node yet) -- inserting
+	// into a HashSet while iterating it directly is unsafe (a rehash can invalidate
+	// the very iterator driving the loop). Snapshotting into a plain, appendable
+	// LocalVector up front and indexing by position sidesteps that: appending to it
+	// while looping never invalidates the elements already visited.
+	//
+	// Task 0295 postmortem (Food Forest, 2026-09-09): the earlier single-level fix in
+	// update_add_child (this file) only covered a child pushed there explicitly via a
+	// script's own NOTIFICATION_ACCESSIBILITY_UPDATE handling. This loop is the OTHER,
+	// more general path: whenever _ensure_node below builds a brand-new node for an
+	// element that already has structurally-owned children (AccessibilityElement::children,
+	// populated at element-creation time, independent of update_add_child), every one of
+	// those children ids gets pushed here unconditionally -- with no guarantee any of them
+	// were independently queued (present in wd.update) this pass. A real Food Forest
+	// register screen (nested containers: VBoxContainer > LineEdit/Button, multiple
+	// levels) reproduced the exact same "children ids which are neither in the current
+	// tree nor the ID of another node from the update" SIGABRT through this path, with
+	// the update_add_child fix already applied -- a single level of _ensure_node isn't
+	// enough when the un-queued gap is N levels deep. Ensuring each child's node here, and
+	// pushing any newly-ensured child onto the same worklist so *its* children get the
+	// identical treatment, closes the gap transitively rather than one level at a time.
+	LocalVector<RID> worklist;
+	worklist.reserve(update_size);
 	for (const RID &rid : wd.update) {
+		worklist.push_back(rid);
+	}
+	for (uint32_t i = 0; i < worklist.size(); i++) {
+		const RID &rid = worklist[i];
 		AccessibilityElement *ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(rid);
 		if (ae && ae->node) {
 			for (const RID &child_rid : ae->children) {
+				AccessibilityElement *child_ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(child_rid);
+				if (child_ae && !child_ae->node) {
+					static_cast<AccessibilityServerAccessKit *>(get_singleton())->_ensure_node(child_rid, child_ae);
+					worklist.push_back(child_rid);
+				}
 				accesskit_node_push_child(ae->node, static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, child_rid));
 			}
 			accesskit_tree_update_push_node(tree_update, static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, rid), ae->node);

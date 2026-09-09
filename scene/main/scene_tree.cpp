@@ -249,6 +249,40 @@ void SceneTree::_accessibility_notify_change(const Node *p_node, bool p_remove) 
 	}
 }
 
+void SceneTree::_update_accessibility_focus(DisplayServerEnums::WindowID p_window_id) {
+	// Note: Do not use `Window::get_focused_window()`, it returns both native and embedded windows, and we only care about focused element in the currently processed native window.
+	// Native window focus is handled in the DisplayServer, or AccessKit subclassing adapter.
+	ObjectID oid = DisplayServer::get_singleton()->window_get_attached_instance_id(p_window_id);
+	Window *w_this = (Window *)ObjectDB::get_instance(oid);
+	if (!w_this) {
+		return;
+	}
+
+	Window *w_focus = w_this->get_focused_subwindow();
+	if (w_focus && !w_focus->is_part_of_edited_scene()) {
+		w_this = w_focus;
+	}
+
+	// Popups have no native window focus, but have focused element.
+	DisplayServerEnums::WindowID popup_id = DisplayServer::get_singleton()->window_get_active_popup();
+	if (popup_id != DisplayServerEnums::INVALID_WINDOW_ID) {
+		Window *popup_w = Window::get_from_id(popup_id);
+		if (popup_w && w_this->is_ancestor_of(popup_w)) {
+			w_this = popup_w;
+		}
+	}
+
+	RID new_focus_element;
+	Control *n_focus = w_this->gui_get_focus_owner();
+	if (n_focus && !n_focus->is_part_of_edited_scene()) {
+		new_focus_element = n_focus->get_focused_accessibility_element();
+	} else {
+		new_focus_element = w_this->get_focused_accessibility_element();
+	}
+
+	AccessibilityServer::get_singleton()->update_set_focus(new_focus_element);
+}
+
 void SceneTree::_process_accessibility_changes(DisplayServerEnums::WindowID p_window_id) {
 	// Process NOTIFICATION_ACCESSIBILITY_UPDATE.
 	Vector<ObjectID> processed;
@@ -264,38 +298,37 @@ void SceneTree::_process_accessibility_changes(DisplayServerEnums::WindowID p_wi
 		processed.push_back(id);
 	}
 
-	// Track focus change.
-	// Note: Do not use `Window::get_focused_window()`, it returns both native and embedded windows, and we only care about focused element in the currently processed native window.
-	// Native window focus is handled in the DisplayServer, or AccessKit subclassing adapter.
-	ObjectID oid = DisplayServer::get_singleton()->window_get_attached_instance_id(p_window_id);
-	Window *w_this = (Window *)ObjectDB::get_instance(oid);
-	if (w_this) {
-		Window *w_focus = w_this->get_focused_subwindow();
-		if (w_focus && !w_focus->is_part_of_edited_scene()) {
-			w_this = w_focus;
-		}
-
-		// Popups have no native window focus, but have focused element.
-		DisplayServerEnums::WindowID popup_id = DisplayServer::get_singleton()->window_get_active_popup();
-		if (popup_id != DisplayServerEnums::INVALID_WINDOW_ID) {
-			Window *popup_w = Window::get_from_id(popup_id);
-			if (popup_w && w_this->is_ancestor_of(popup_w)) {
-				w_this = popup_w;
-			}
-		}
-
-		RID new_focus_element;
-		Control *n_focus = w_this->gui_get_focus_owner();
-		if (n_focus && !n_focus->is_part_of_edited_scene()) {
-			new_focus_element = n_focus->get_focused_accessibility_element();
-		} else {
-			new_focus_element = w_this->get_focused_accessibility_element();
-		}
-
-		AccessibilityServer::get_singleton()->update_set_focus(new_focus_element);
-	}
+	_update_accessibility_focus(p_window_id);
 
 	// Cleanup.
+	for (const ObjectID &id : processed) {
+		accessibility_change_queue.erase(id);
+	}
+}
+
+void SceneTree::_process_accessibility_queue_sync(int p_window_id) {
+	// Synchronous variant of _process_accessibility_changes used by the
+	// Android initial-tree materialization path.  It processes every node
+	// in the accessibility_change_queue by sending NOTIFICATION_ACCESSIBILITY_UPDATE,
+	// then sets the focus and cleans up.  No timing guard is applied so the
+	// very first tree snapshot is available immediately.
+	Vector<ObjectID> processed;
+	for (const ObjectID &id : accessibility_change_queue) {
+		Node *node = Object::cast_to<Node>(ObjectDB::get_instance(id));
+		if (!node || !node->get_non_popup_window()) {
+			processed.push_back(id);
+			continue;
+		}
+		if (node->get_non_popup_window()->get_window_id() != p_window_id) {
+			processed.push_back(id);
+			continue;
+		}
+		node->notification(Node::NOTIFICATION_ACCESSIBILITY_UPDATE);
+		processed.push_back(id);
+	}
+
+	_update_accessibility_focus(p_window_id);
+
 	for (const ObjectID &id : processed) {
 		accessibility_change_queue.erase(id);
 	}

@@ -98,6 +98,43 @@ fn new_event<'local>(
     event
 }
 
+// Food Forest fix (2026-09-13, ops session, real-crash postmortem): mirrors
+// GodotAccessibilityBridge.java's own `flushEvents()` guard (Task 0295 postmortem, see that
+// method's doc comment) for the exact same Android API contract --
+// ViewParent.requestSendAccessibilityEvent() throws IllegalStateException("Accessibility
+// off. Did you forget to check that?") whenever AccessibilityManager.isEnabled() is false.
+// That Java-side guard only covers the periodic/reactive tree-update flush; it does nothing
+// for this crate's OWN independent call below, reached via AccessKit's `raise()` ->
+// `send_simple_event`/`send_window_content_changed` -> here, whenever AccessKit's Rust side
+// decides a completed-action event needs to fire. isEnabled() is false by default for any
+// real player with no screen reader active -- not just during Maestro/UiAutomator's
+// transient on/off toggling -- so this call crashed the app unconditionally on essentially
+// every real completed UI action (confirmed live: reproduced deterministically via a direct
+// device tap after planting, real device tombstone, this exact function/line). On any
+// failure to even perform the check itself, fail safe (assume disabled, skip the event)
+// rather than risk a second crash inside the guard.
+fn is_accessibility_enabled(env: &mut JNIEnv, host: &JObject) -> bool {
+    (|| -> jni::errors::Result<bool> {
+        let context = env
+            .call_method(host, "getContext", "()Landroid/content/Context;", &[])?
+            .l()?;
+        let service_name = env.new_string("accessibility")?;
+        let manager = env
+            .call_method(
+                &context,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[(&service_name).into()],
+            )?
+            .l()?;
+        if manager.is_null() {
+            return Ok(false);
+        }
+        env.call_method(&manager, "isEnabled", "()Z", &[])?.z()
+    })()
+    .unwrap_or(false)
+}
+
 fn send_completed_event(env: &mut JNIEnv, host: &JObject, event: JObject) {
     let parent = jni_unwrap(
         jni_unwrap(
@@ -112,6 +149,12 @@ fn send_completed_event(env: &mut JNIEnv, host: &JObject, event: JObject) {
     if parent.is_null() {
         eprintln!(
             "food-forest-accesskit-diag: send_completed_event -- host.getParent() is null (host detached?), skipping this event instead of crashing"
+        );
+        return;
+    }
+    if !is_accessibility_enabled(env, host) {
+        eprintln!(
+            "food-forest-accesskit-diag: send_completed_event -- accessibility not enabled, skipping this event instead of crashing"
         );
         return;
     }

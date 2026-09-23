@@ -1,0 +1,21 @@
+# scroll.yaml — Scroll inside a ScrollContainer and assert state via stable id
+appId: org.godotengine.androidaccessibilityfixture
+---
+- launchApp
+- waitForAnimationToEnd
+- swipe:
+    from:
+      id: "org.godotengine.androidaccessibilityfixture:id/fixture_scroll_target"
+    direction: UP
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_scroll_item_5"
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_scroll_state"
+- assertVisible:
+    text: "Scroll: moved"
+- swipe:
+    from:
+      id: "org.godotengine.androidaccessibilityfixture:id/fixture_scroll_target"
+    direction: DOWN
+- assertVisible:
+    text: "Scroll: at top"

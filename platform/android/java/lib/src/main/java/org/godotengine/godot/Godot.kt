@@ -569,6 +569,7 @@ class Godot private constructor(val context: Context) {
 			}
 
 			renderView?.let {
+				it.installAccessibilityBridge()
 				it.startRenderer()
 				containerLayout?.addView(
 					it.view,
@@ -759,6 +760,7 @@ class Godot private constructor(val context: Context) {
 			plugin.onMainDestroy()
 		}
 
+		renderView?.uninstallAccessibilityBridge()
 		if (renderView?.blockingExitRenderer(EXIT_RENDERER_TIMEOUT_IN_MS) != true) {
 			Log.w(TAG, "Unable to exit the renderer within $EXIT_RENDERER_TIMEOUT_IN_MS ms... Force quitting the process.")
 			onGodotTerminating()

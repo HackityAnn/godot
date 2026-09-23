@@ -26,6 +26,14 @@ def get_tools(env: "SConsEnvironment"):
 def get_opts():
     from SCons.Variables import BoolVariable
 
+    # The dependency installer places cross-compilation dependencies in the
+    # checkout's bin directory. An environment override keeps the SDK location
+    # explicit for CI and custom toolchains.
+    godot_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    accesskit_sdk_path = os.environ.get(
+        "ACCESSKIT_SDK_PATH", os.path.join(godot_root, "bin", "build_deps", "accesskit")
+    )
+
     return [
         ("ANDROID_HOME", "Path to the Android SDK", get_env_android_sdk_root()),
         (
@@ -40,6 +48,11 @@ def get_opts():
             False,
         ),
         BoolVariable("swappy", "Use Swappy Frame Pacing library", False),
+        (
+            "accesskit_sdk_path",
+            "Path to the AccessKit C SDK",
+            accesskit_sdk_path,
+        ),
     ]
 
 
@@ -251,6 +264,64 @@ def configure(env: "SConsEnvironment"):
     env.Append(LINKFLAGS=["-Wl,--gc-sections", "-Wl,--no-undefined", "-Wl,-z,now"])
     env.Append(LINKFLAGS=["-Wl,--build-id"])
     env.Append(LINKFLAGS=["-Wl,-soname,libgodot_android.so"])
+
+    # AccessKit screen reader support
+
+    accesskit_arch_map = {
+        "arm64": "arm64-v8a",
+        "x86_64": "x86_64",
+        "arm32": "armeabi-v7a",
+        "x86_32": "x86",
+    }
+
+    if env["accesskit"]:
+        if os.path.isdir(env["accesskit_sdk_path"]):
+            include_path = os.path.join(env["accesskit_sdk_path"], "include")
+            header_path = os.path.join(include_path, "accesskit.h")
+            if not os.path.isfile(header_path):
+                print_error(
+                    "AccessKit C header not found for Android.\n"
+                    f"Expected: {header_path}\n"
+                    "Install AccessKit dependencies via `python misc/scripts/install_accesskit.py` "
+                    "or disable with `accesskit=no`."
+                )
+                sys.exit(255)
+
+            env.Prepend(CPPPATH=[include_path])
+            android_arch = accesskit_arch_map.get(env["arch"])
+            if android_arch:
+                lib_path = os.path.join(
+                    env["accesskit_sdk_path"], "lib", "android", android_arch, "static", "libaccesskit.a"
+                )
+                if os.path.isfile(lib_path):
+                    env.Append(
+                        LIBPATH=[os.path.dirname(lib_path)]
+                    )
+                    env.Append(LIBS=["accesskit"])
+                    env.Append(CPPDEFINES=["ACCESSKIT_ENABLED"])
+                else:
+                    print_error(
+                        f"AccessKit static library not found for arch '{env['arch']}' (Android ABI '{android_arch}').\n"
+                        f"Expected: {lib_path}\n"
+                        "Install AccessKit dependencies via `python misc/scripts/install_accesskit.py` "
+                        "or disable with `accesskit=no`."
+                    )
+                    sys.exit(255)
+            else:
+                print_error(
+                    f"AccessKit does not support arch '{env['arch']}' on Android.\n"
+                    "Supported Android architectures: arm64, x86_64, arm32, x86_32."
+                )
+                sys.exit(255)
+        else:
+            print_error(
+                "AccessKit SDK directory not found for Android.\n"
+                f"Expected: {env['accesskit_sdk_path']}\n"
+                "Install AccessKit dependencies via `python misc/scripts/install_accesskit.py`, "
+                "set `ACCESSKIT_SDK_PATH` (or `accesskit_sdk_path`) to the SDK directory, "
+                "or disable with `accesskit=no`."
+            )
+            sys.exit(255)
 
     env.Prepend(CPPPATH=["#platform/android"])
     env.Append(CPPDEFINES=["ANDROID_ENABLED", "UNIX_ENABLED"])

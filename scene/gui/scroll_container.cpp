@@ -586,6 +586,11 @@ void ScrollContainer::_notification(int p_what) {
 			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_SCROLL_RIGHT, callable_mp(this, &ScrollContainer::_accessibility_action_scroll_right));
 			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_SCROLL_UP, callable_mp(this, &ScrollContainer::_accessibility_action_scroll_up));
 			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_SET_SCROLL_OFFSET, callable_mp(this, &ScrollContainer::_accessibility_action_scroll_set));
+
+			AccessibilityServer::get_singleton()->update_set_scroll_y_range(ae, 0.0, get_v_scroll_bar()->get_max());
+			AccessibilityServer::get_singleton()->update_set_scroll_x_range(ae, 0.0, get_h_scroll_bar()->get_max());
+			AccessibilityServer::get_singleton()->update_set_scroll_y(ae, get_v_scroll());
+			AccessibilityServer::get_singleton()->update_set_scroll_x(ae, get_h_scroll());
 		} break;
 
 		case NOTIFICATION_THEME_CHANGED: {

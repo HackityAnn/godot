@@ -432,4 +432,33 @@ internal class GodotNativeBridge(private val godot: Godot) {
 			}
 		}
 	}
+
+	// --- Accessibility bridge lifecycle (narrow native interface) ---
+
+	/**
+	 * Installs the Android accessibility bridge on the render view.
+	 *
+	 * <p>This is called by native code (via [GodotJavaWrapper]) to attach an
+	 * [android.view.accessibility.AccessibilityNodeProvider] that exposes the
+	 * Godot scene tree to TalkBack, UIAutomator, and automation tools.
+	 * The install is idempotent — subsequent calls have no additional effect.</p>
+	 *
+	 * <p>Ordinary touch, key, pointer-capture, and rendering behavior is
+	 * <strong>not</strong> altered by installing the bridge.</p>
+	 */
+	private fun nativeInstallAccessibilityBridge() {
+		godot.renderView?.installAccessibilityBridge()
+	}
+
+	/**
+	 * Removes the Android accessibility bridge from the render view.
+	 *
+	 * <p>This is called by native code (via [GodotJavaWrapper]) to detach
+	 * the [android.view.accessibility.AccessibilityNodeProvider] from the
+	 * render view. The uninstall is idempotent — subsequent calls or
+	 * calling after an uninstall are safe.</p>
+	 */
+	private fun nativeUninstallAccessibilityBridge() {
+		godot.renderView?.uninstallAccessibilityBridge()
+	}
 }

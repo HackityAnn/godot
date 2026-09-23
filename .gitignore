@@ -396,3 +396,10 @@ $RECYCLE.BIN/
 *.msp
 *.lnk
 *.generated.props
+
+# Android accessibility test fixture: build/export/runtime artifacts
+tests/projects/android_accessibility_fixture/android/build/
+tests/projects/android_accessibility_fixture/android/.build_version
+tests/projects/android_accessibility_fixture/android_source.zip
+tests/projects/android_accessibility_fixture/.godot/
+tests/tests/maestro/artifacts/

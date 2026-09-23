@@ -103,6 +103,10 @@ GodotJavaWrapper::GodotJavaWrapper(JNIEnv *p_env, jobject p_godot_native_bridge)
 	_enter_pip_mode = p_env->GetMethodID(godot_native_bridge_class, "nativeEnterPiPMode", "()V");
 	_set_pip_mode_aspect_ratio = p_env->GetMethodID(godot_native_bridge_class, "nativeSetPiPModeAspectRatio", "(II)V");
 	_set_auto_enter_pip_mode_on_background = p_env->GetMethodID(godot_native_bridge_class, "nativeSetAutoEnterPiPModeOnBackground", "(Z)V");
+
+	// Accessibility bridge lifecycle (narrow native interface).
+	_install_accessibility_bridge = p_env->GetMethodID(godot_native_bridge_class, "nativeInstallAccessibilityBridge", "()V");
+	_uninstall_accessibility_bridge = p_env->GetMethodID(godot_native_bridge_class, "nativeUninstallAccessibilityBridge", "()V");
 }
 
 GodotJavaWrapper::~GodotJavaWrapper() {
@@ -755,4 +759,26 @@ void GodotJavaWrapper::set_auto_enter_pip_mode_on_background(bool p_auto_enter_o
 		ERR_FAIL_NULL(env);
 		env->CallVoidMethod(godot_native_bridge, _set_auto_enter_pip_mode_on_background, p_auto_enter_on_background);
 	}
+}
+
+// --- Accessibility bridge lifecycle (narrow native interface) ---
+
+void GodotJavaWrapper::install_accessibility_bridge() {
+	if (!_install_accessibility_bridge) {
+		WARN_PRINT("Accessibility bridge: nativeInstallAccessibilityBridge method not found.");
+		return;
+	}
+	JNIEnv *env = get_jni_env();
+	ERR_FAIL_NULL(env);
+	env->CallVoidMethod(godot_native_bridge, _install_accessibility_bridge);
+}
+
+void GodotJavaWrapper::uninstall_accessibility_bridge() {
+	if (!_uninstall_accessibility_bridge) {
+		WARN_PRINT("Accessibility bridge: nativeUninstallAccessibilityBridge method not found.");
+		return;
+	}
+	JNIEnv *env = get_jni_env();
+	ERR_FAIL_NULL(env);
+	env->CallVoidMethod(godot_native_bridge, _uninstall_accessibility_bridge);
 }

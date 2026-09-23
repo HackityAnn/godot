@@ -1,0 +1,169 @@
+[gd_scene load_steps=3 format=3 uid="uid://android_fixture_main"]
+
+[ext_resource type="Script" path="res://main.gd" id="1"]
+
+[node name="AccessibilityFixture" type="Control"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_mode = 1
+script = ExtResource("1")
+
+[node name="VBoxLayout" type="VBoxContainer" parent="."]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+theme_override_constants/separation = 16
+
+[node name="SectionLabel" type="Label" parent="VBoxLayout"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "=== Android Accessibility Fixture ==="
+horizontal_alignment = 1
+
+[node name="HBoxButtons" type="HBoxContainer" parent="VBoxLayout"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="Button" type="Button" parent="VBoxLayout/HBoxButtons"]
+accessibility_id = "fixture_button"
+text = "Tap Me"
+toggle_mode = true
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="ButtonState" type="Label" parent="VBoxLayout/HBoxButtons"]
+accessibility_id = "fixture_button_state"
+text = "State: not pressed"
+layout_mode = 2
+size_flags_horizontal = 3
+focus_mode = 0
+
+[node name="HBoxInput" type="HBoxContainer" parent="VBoxLayout"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="LineEdit" type="LineEdit" parent="VBoxLayout/HBoxInput"]
+accessibility_id = "fixture_editable_field"
+hint_tooltip = "Enter text here"
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "Type something..."
+
+[node name="InputState" type="Label" parent="VBoxLayout/HBoxInput"]
+accessibility_id = "fixture_edit_state"
+text = "Input: (empty)"
+layout_mode = 2
+size_flags_horizontal = 3
+focus_mode = 0
+
+[node name="HBoxToggle" type="HBoxContainer" parent="VBoxLayout"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="CheckBox" type="CheckBox" parent="VBoxLayout/HBoxToggle"]
+accessibility_id = "fixture_toggle"
+text = "Toggle Me"
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="ToggleState" type="Label" parent="VBoxLayout/HBoxToggle"]
+accessibility_id = "fixture_toggle_state"
+text = "State: unchecked"
+layout_mode = 2
+size_flags_horizontal = 3
+focus_mode = 0
+
+[node name="ScrollContainer" type="ScrollContainer" parent="VBoxLayout"]
+accessibility_id = "fixture_scroll_target"
+layout_mode = 2
+custom_minimum_size = Vector2(0, 240)
+size_flags_horizontal = 3
+horizontal_scroll_mode = 2
+
+[node name="ScrollContent" type="VBoxContainer" parent="VBoxLayout/ScrollContainer"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+theme_override_constants/separation = 12
+
+[node name="ScrollItem1" type="Label" parent="VBoxLayout/ScrollContainer/ScrollContent"]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 96)
+size_flags_horizontal = 3
+text = "Scroll item 1"
+accessibility_id = "fixture_scroll_item_1"
+
+[node name="ScrollItem2" type="Label" parent="VBoxLayout/ScrollContainer/ScrollContent"]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 96)
+size_flags_horizontal = 3
+text = "Scroll item 2"
+accessibility_id = "fixture_scroll_item_2"
+
+[node name="ScrollItem3" type="Label" parent="VBoxLayout/ScrollContainer/ScrollContent"]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 96)
+size_flags_horizontal = 3
+text = "Scroll item 3"
+accessibility_id = "fixture_scroll_item_3"
+
+[node name="ScrollItem4" type="Label" parent="VBoxLayout/ScrollContainer/ScrollContent"]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 96)
+size_flags_horizontal = 3
+text = "Scroll item 4"
+accessibility_id = "fixture_scroll_item_4"
+
+[node name="ScrollItem5" type="Label" parent="VBoxLayout/ScrollContainer/ScrollContent"]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 96)
+size_flags_horizontal = 3
+text = "Scroll item 5"
+accessibility_id = "fixture_scroll_item_5"
+
+[node name="ScrollState" type="Label" parent="VBoxLayout"]
+accessibility_id = "fixture_scroll_state"
+text = "Scroll: at top"
+layout_mode = 2
+size_flags_horizontal = 3
+focus_mode = 0
+
+[node name="HBoxDialog" type="HBoxContainer" parent="VBoxLayout"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="DialogButton" type="Button" parent="VBoxLayout/HBoxDialog"]
+accessibility_id = "fixture_dialog_button"
+text = "Open Dialog"
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="DialogState" type="Label" parent="VBoxLayout/HBoxDialog"]
+accessibility_id = "fixture_dialog_state"
+text = "Dialog: closed"
+layout_mode = 2
+size_flags_horizontal = 3
+focus_mode = 0
+
+[node name="AcceptDialog" type="AcceptDialog" parent="VBoxLayout"]
+title = "Fixture Dialog"
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="DialogBody" type="VBoxContainer" parent="VBoxLayout/AcceptDialog"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 8
+
+[node name="DialogText" type="Label" parent="VBoxLayout/AcceptDialog/DialogBody"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "This is a test dialog. Press OK to close."
+accessibility_id = "fixture_accept_dialog"
+
+[node name="DialogCloseButton" type="Button" parent="VBoxLayout/AcceptDialog/DialogBody"]
+accessibility_id = "fixture_dialog_close_button"
+text = "OK"
+layout_mode = 2
+size_flags_horizontal = 3

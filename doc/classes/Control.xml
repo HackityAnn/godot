@@ -1042,7 +1042,24 @@
 			The paths to the nodes which are describing this node.
 		</member>
 		<member name="accessibility_description" type="String" setter="set_accessibility_description" getter="get_accessibility_description" default="&quot;&quot;">
-			The human-readable node description that is reported to assistive apps.
+			The human-readable node description that is reported to assistive apps. On Android, this is exposed as the [code]contentDescription[/code] of the virtual view and read aloud by TalkBack when the node receives focus. Use it to provide additional context beyond the name, such as the current state of a control or a more detailed explanation of its purpose.
+		</member>
+		<member name="accessibility_id" type="String" setter="set_accessibility_id" getter="get_accessibility_id" default="&quot;&quot;">
+			A stable, non-localized identifier for accessibility automation. On Android, a valid value is exposed as a qualified [code]viewIdResourceName[/code] (e.g., [code]com.example.app:id/my_button[/code]). IDs must start with a lowercase letter and contain only lowercase letters, digits, and underscores ([code][a-z][a-z0-9_]*[/code]). Visible controls should not share an ID. The engine validates this value in the editor and emits a warning for invalid or duplicate IDs.
+			[b]Android automation example (Maestro):[/b] [codeblocks]
+			[codestart]yaml
+			# Tap a button identified by its stable accessibility_id
+			appId: com.example.app
+			---
+			- launchApp
+			- tapOn:
+			    id: "com.example.app:id/submit_button"
+			[/codestart]
+			[/codeblocks]
+			Maestro flows should always use [code]id[/code] selectors for interactive controls. Text or content-description selectors are only acceptable for tests that intentionally verify user-facing wording.
+		</member>
+		<member name="accessibility_name" type="String" setter="set_accessibility_name" getter="get_accessibility_name" default="&quot;&quot;">
+			The human-readable node name that is reported to assistive apps. On Android, this is exposed as the [code]text[/code] property of the virtual view and read aloud by TalkBack. Use short, descriptive text that conveys the control's purpose. Avoid generic labels like "Button" — instead, use context-aware names like "Submit", "Close dialog", or "Toggle dark mode".
 		</member>
 		<member name="accessibility_flow_to_nodes" type="NodePath[]" setter="set_accessibility_flow_to_nodes" getter="get_accessibility_flow_to_nodes" default="[]">
 			The paths to the nodes which this node flows into.
@@ -1052,9 +1069,6 @@
 		</member>
 		<member name="accessibility_live" type="int" setter="set_accessibility_live" getter="get_accessibility_live" enum="AccessibilityServer.AccessibilityLiveMode" default="0">
 			The mode with which a live region updates. A live region is a [Node] that is updated as a result of an external event when the user's focus may be elsewhere.
-		</member>
-		<member name="accessibility_name" type="String" setter="set_accessibility_name" getter="get_accessibility_name" default="&quot;&quot;">
-			The human-readable node name that is reported to assistive apps.
 		</member>
 		<member name="anchor_bottom" type="float" setter="_set_anchor" getter="get_anchor" default="0.0">
 			Anchors the bottom edge of the node to the origin, the center, or the end of its parent control. It changes how the bottom offset updates when the node moves or changes size. You can use one of the [enum Anchor] constants for convenience.

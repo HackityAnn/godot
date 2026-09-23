@@ -1,0 +1,19 @@
+# dialog.yaml — Open a dialog, assert transition, then close it via stable ids
+appId: org.godotengine.androidaccessibilityfixture
+---
+- launchApp
+- waitForAnimationToEnd
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_dialog_button"
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_accept_dialog"
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_dialog_close_button"
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_dialog_close_button"
+- assertNotVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_accept_dialog"
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_dialog_state"
+- assertVisible:
+    text: "Dialog: closed"

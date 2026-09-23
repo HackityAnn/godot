@@ -40,6 +40,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/string/android_resource_id.h"
 #include "core/string/string_builder.h"
 #include "scene/gui/container.h"
 #include "scene/gui/scroll_container.h"
@@ -322,12 +323,41 @@ PackedStringArray Control::get_accessibility_configuration_warnings() const {
 		}
 	}
 
+	const String &id = data.accessibility_id;
+	if (!id.is_empty()) {
+		if (!is_valid_android_resource_id(id)) {
+			warnings.push_back(RTR("Accessibility ID must start with a lowercase letter and contain only [a-z0-9_] for Android resource IDs."));
+		}
+	}
+
+	// Warn about duplicate accessibility IDs among visible controls.
+	if (!id.is_empty() && is_inside_tree()) {
+		// IDs must be unique within the visible scene, not merely among descendants.
+		int duplicate_count = 0;
+		_control_find_duplicates_recursive(get_tree()->get_root(), id, duplicate_count);
+		if (duplicate_count > 0) {
+			warnings.push_back(vformat(RTR("Duplicate accessibility_id '%s' among visible controls."), id));
+		}
+	}
+
 	return warnings;
 }
 
 bool Control::is_text_field() const {
 	ERR_READ_THREAD_GUARD_V(false);
 	return false;
+}
+
+
+void Control::_control_find_duplicates_recursive(const Node *p_node, const String &p_id, int &r_count) const {
+	if (const Control *control = Object::cast_to<Control>(p_node)) {
+		if (control != this && control->is_visible_in_tree() && control->get_accessibility_id() == p_id) {
+			r_count++;
+		}
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		_control_find_duplicates_recursive(p_node->get_child(i), p_id, r_count);
+	}
 }
 
 // Dynamic properties.
@@ -576,6 +606,18 @@ void Control::_validate_property(PropertyInfo &p_property) const {
 
 	if (Engine::get_singleton()->is_editor_hint() && p_property.name == "scale") {
 		p_property.hint = PROPERTY_HINT_LINK;
+	}
+
+	// Validate Android resource ID syntax for accessibility_id.
+	if (Engine::get_singleton()->is_editor_hint() && p_property.name == "accessibility_id") {
+		const String &id = data.accessibility_id;
+		if (!id.is_empty()) {
+			if (!is_valid_android_resource_id(id)) {
+				p_property.hint_string = RTR("Android resource ID: must start with a lowercase letter and contain only [a-z0-9_] ");
+			}
+		} else {
+			p_property.hint_string = RTR("Optional: if set, must start with [a-z] and contain only [a-z0-9_]");
+		}
 	}
 	// Validate which positioning properties should be displayed depending on the parent and the layout mode.
 	Control *parent_control = get_parent_control();
@@ -2869,6 +2911,19 @@ String Control::get_accessibility_name() const {
 	return tr(data.accessibility_name);
 }
 
+void Control::set_accessibility_id(const String &p_id) {
+	ERR_THREAD_GUARD
+	if (data.accessibility_id != p_id) {
+		data.accessibility_id = p_id;
+		queue_accessibility_update();
+		update_configuration_warnings();
+	}
+}
+
+String Control::get_accessibility_id() const {
+	return data.accessibility_id;
+}
+
 void Control::set_accessibility_description(const String &p_description) {
 	ERR_THREAD_GUARD
 	if (data.accessibility_description != p_description) {
@@ -4480,6 +4535,7 @@ void Control::_notification(int p_notification) {
 
 			// Base info.
 			AccessibilityServer::get_singleton()->update_set_name(ae, _get_accessibility_name());
+			AccessibilityServer::get_singleton()->update_set_accessibility_id(ae, data.accessibility_id);
 			AccessibilityServer::get_singleton()->update_set_description(ae, get_accessibility_description());
 			AccessibilityServer::get_singleton()->update_set_live(ae, get_accessibility_live());
 
@@ -4905,6 +4961,8 @@ void Control::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_accessibility_name", "name"), &Control::set_accessibility_name);
 	ClassDB::bind_method(D_METHOD("get_accessibility_name"), &Control::get_accessibility_name);
+	ClassDB::bind_method(D_METHOD("set_accessibility_id", "id"), &Control::set_accessibility_id);
+	ClassDB::bind_method(D_METHOD("get_accessibility_id"), &Control::get_accessibility_id);
 	ClassDB::bind_method(D_METHOD("set_accessibility_description", "description"), &Control::set_accessibility_description);
 	ClassDB::bind_method(D_METHOD("get_accessibility_description"), &Control::get_accessibility_description);
 	ClassDB::bind_method(D_METHOD("set_accessibility_live", "mode"), &Control::set_accessibility_live);
@@ -5076,6 +5134,7 @@ void Control::_bind_methods() {
 
 	ADD_GROUP("Accessibility", "accessibility_");
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "accessibility_name"), "set_accessibility_name", "get_accessibility_name");
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "accessibility_id"), "set_accessibility_id", "get_accessibility_id");
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "accessibility_description"), "set_accessibility_description", "get_accessibility_description");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "accessibility_live", PROPERTY_HINT_ENUM, "Off,Polite,Assertive"), "set_accessibility_live", "get_accessibility_live");
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "accessibility_controls_nodes", PROPERTY_HINT_ARRAY_TYPE, "NodePath"), "set_accessibility_controls_nodes", "get_accessibility_controls_nodes");

@@ -65,12 +65,14 @@ public:
 	virtual void set_window_callbacks(DisplayServerEnums::WindowID p_window_id, const Callable &p_activate_callable, const Callable &p_deativate_callable) override {}
 	virtual void window_activation_completed(DisplayServerEnums::WindowID p_window_id) override {}
 	virtual void window_deactivation_completed(DisplayServerEnums::WindowID p_window_id) override {}
+	virtual void window_initial_populate(DisplayServerEnums::WindowID p_window_id) override {}
 
 	virtual void update_set_role(const RID &p_id, AccessibilityServerEnums::AccessibilityRole p_role) override {}
 	virtual void update_set_name(const RID &p_id, const String &p_name) override {}
 	virtual void update_set_braille_label(const RID &p_id, const String &p_name) override {}
 	virtual void update_set_braille_role_description(const RID &p_id, const String &p_description) override {}
 	virtual void update_set_extra_info(const RID &p_id, const String &p_name_extra_info) override {}
+	virtual void update_set_accessibility_id(const RID &p_id, const String &p_id_name) override {}
 	virtual void update_set_description(const RID &p_id, const String &p_description) override {}
 	virtual void update_set_value(const RID &p_id, const String &p_value) override {}
 	virtual void update_set_tooltip(const RID &p_id, const String &p_tooltip) override {}

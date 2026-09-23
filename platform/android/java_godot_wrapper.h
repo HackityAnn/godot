@@ -97,6 +97,10 @@ private:
 	jmethodID _set_pip_mode_aspect_ratio = nullptr;
 	jmethodID _set_auto_enter_pip_mode_on_background = nullptr;
 
+	// Accessibility bridge lifecycle (narrow native interface).
+	jmethodID _install_accessibility_bridge = nullptr;
+	jmethodID _uninstall_accessibility_bridge = nullptr;
+
 public:
 	GodotJavaWrapper(JNIEnv *p_env, jobject p_godot_native_bridge);
 	~GodotJavaWrapper();
@@ -166,4 +170,8 @@ public:
 	void enter_pip_mode();
 	void set_pip_mode_aspect_ratio(int p_numerator, int p_denominator);
 	void set_auto_enter_pip_mode_on_background(bool p_auto_enter_on_background);
+
+	// --- Accessibility bridge lifecycle (narrow native interface) ---
+	void install_accessibility_bridge();
+	void uninstall_accessibility_bridge();
 };

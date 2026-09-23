@@ -47,6 +47,7 @@ import android.view.PointerIcon;
 import android.view.SurfaceView;
 
 import androidx.annotation.Keep;
+import androidx.annotation.Nullable;
 
 import java.io.InputStream;
 
@@ -55,6 +56,7 @@ class GodotVulkanRenderView extends VkSurfaceView implements GodotRenderView {
 	private final GodotInputHandler mInputHandler;
 	private final VkRenderer mRenderer;
 	private final SparseArray<PointerIcon> customPointerIcons = new SparseArray<>();
+	private GodotAccessibilityBridge accessibilityBridge;
 
 	public GodotVulkanRenderView(Godot godot, GodotInputHandler inputHandler, boolean shouldBeTranslucent) {
 		super(godot.getContext());
@@ -127,6 +129,7 @@ class GodotVulkanRenderView extends VkSurfaceView implements GodotRenderView {
 	@SuppressLint("ClickableViewAccessibility")
 	@Override
 	public boolean onTouchEvent(MotionEvent event) {
+		GodotAccessibilityBridge.onTouchEvent(accessibilityBridge, event);
 		super.onTouchEvent(event);
 		return mInputHandler.onTouchEvent(event);
 	}
@@ -222,5 +225,21 @@ class GodotVulkanRenderView extends VkSurfaceView implements GodotRenderView {
 	@Override
 	public PointerIcon onResolvePointerIcon(MotionEvent me, int pointerIndex) {
 		return getPointerIcon();
+	}
+
+	@Override
+	public boolean onHoverEvent(MotionEvent event) {
+		GodotAccessibilityBridge.onHoverEvent(accessibilityBridge, event);
+		return super.onHoverEvent(event);
+	}
+
+	@Override
+	public GodotAccessibilityBridge getAccessibilityBridge() {
+		return accessibilityBridge;
+	}
+
+	@Override
+	public void setAccessibilityBridge(@Nullable GodotAccessibilityBridge bridge) {
+		this.accessibilityBridge = bridge;
 	}
 }

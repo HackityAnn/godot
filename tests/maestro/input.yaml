@@ -1,0 +1,12 @@
+# input.yaml — Enter text into an editable field and verify via stable id
+appId: org.godotengine.androidaccessibilityfixture
+---
+- launchApp
+- waitForAnimationToEnd
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_editable_field"
+- inputText: "MaestroInput"
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_edit_state"
+- assertVisible:
+    text: "Input: MaestroInput"

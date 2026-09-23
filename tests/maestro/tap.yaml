@@ -1,0 +1,13 @@
+# tap.yaml — Tap a button and verify state change via stable id
+appId: org.godotengine.androidaccessibilityfixture
+---
+- launchApp
+- waitForAnimationToEnd
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_button"
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_button_state"
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_button"
+- assertVisible:
+    text: "State: not pressed"

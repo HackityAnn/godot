@@ -34,6 +34,10 @@ import org.godotengine.godot.input.GodotInputHandler;
 
 import android.view.SurfaceView;
 
+import androidx.annotation.Keep;
+import androidx.annotation.Nullable;
+
+@Keep
 public interface GodotRenderView {
 	SurfaceView getView();
 
@@ -67,4 +71,54 @@ public interface GodotRenderView {
 	 * @return true if pointer capture is supported.
 	 */
 	boolean canCapturePointer();
+
+	// --- Accessibility bridge lifecycle (shared helper) ---
+
+	/**
+	 * Installs the Android accessibility bridge on this render view.
+	 *
+	 * <p>This attaches an {@link android.view.accessibility.AccessibilityNodeProvider}
+	 * that exposes the Godot scene tree to TalkBack and UIAutomator.  The default
+	 * implementation creates the bridge on first call and installs it.
+	 * Idempotent — calling it multiple times has no additional effect.
+	 *
+	 * <p>Ordinary touch, key, pointer-capture, and rendering behavior is
+	 * <strong>not</strong> altered by installing the bridge.</p>
+	 */
+	default void installAccessibilityBridge() {
+		GodotAccessibilityBridge bridge = getAccessibilityBridge();
+		if (bridge == null) {
+			bridge = GodotAccessibilityBridge.createAndInstall(getView());
+			setAccessibilityBridge(bridge);
+		}
+		bridge.install(getView());
+	}
+
+	/**
+	 * Removes the Android accessibility bridge from this render view.
+	 *
+	 * <p>This is idempotent — calling it multiple times or after an
+	 * uninstall is safe.  After removal, no accessibility events are
+	 * emitted from this view.</p>
+	 */
+	default void uninstallAccessibilityBridge() {
+		GodotAccessibilityBridge bridge = getAccessibilityBridge();
+		if (bridge != null) {
+			bridge.uninstall(getView());
+			setAccessibilityBridge(null);
+		}
+	}
+
+	// --- Accessors required by default methods ---
+
+	/**
+	 * @return The accessibility bridge instance, or {@code null} if not yet created.
+	 */
+	@Nullable
+	GodotAccessibilityBridge getAccessibilityBridge();
+
+	/**
+	 * Sets the accessibility bridge instance for this render view.
+	 */
+	void setAccessibilityBridge(@Nullable GodotAccessibilityBridge bridge);
 }

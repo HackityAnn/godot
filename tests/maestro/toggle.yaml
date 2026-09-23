@@ -1,0 +1,17 @@
+# toggle.yaml — Toggle a checkbox and assert checked state via stable id
+appId: org.godotengine.androidaccessibilityfixture
+---
+- launchApp
+- waitForAnimationToEnd
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_toggle"
+- waitForAnimationToEnd
+- assertVisible:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_toggle_state"
+- assertVisible:
+    text: "State: checked"
+- tapOn:
+    id: "org.godotengine.androidaccessibilityfixture:id/fixture_toggle"
+- waitForAnimationToEnd
+- assertVisible:
+    text: "State: unchecked"

@@ -30,8 +30,10 @@
 
 #include "check_box.h"
 
+#include "core/object/callable_mp.h"
 #include "scene/theme/theme_db.h"
 #include "servers/display/accessibility_server.h"
+#include "servers/display/accessibility_server_enums.h"
 
 Size2 CheckBox::get_icon_size() const {
 	Size2 tex_size = Size2(0, 0);
@@ -80,6 +82,10 @@ Size2 CheckBox::get_minimum_size() const {
 	return minsize;
 }
 
+void CheckBox::_accessibility_action_click(const Variant &p_data) {
+	BaseButton::_accessibility_action_click(p_data);
+}
+
 void CheckBox::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ACCESSIBILITY_UPDATE: {
@@ -91,6 +97,8 @@ void CheckBox::_notification(int p_what) {
 			} else {
 				AccessibilityServer::get_singleton()->update_set_role(ae, AccessibilityServerEnums::AccessibilityRole::ROLE_CHECK_BOX);
 			}
+
+			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_CLICK, callable_mp(this, &CheckBox::_accessibility_action_click));
 		} break;
 
 		case NOTIFICATION_THEME_CHANGED:

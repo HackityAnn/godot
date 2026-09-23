@@ -302,6 +302,7 @@ private:
 		// Accessibility.
 
 		String accessibility_name;
+		String accessibility_id;
 		String accessibility_description;
 		AccessibilityServerEnums::AccessibilityLiveMode accessibility_live = AccessibilityServerEnums::AccessibilityLiveMode::LIVE_OFF;
 
@@ -452,6 +453,8 @@ protected:
 	void _accessibility_action_show_tooltip(const Variant &p_data);
 	void _accessibility_action_hide_tooltip(const Variant &p_data);
 	void _accessibility_action_scroll_into_view(const Variant &p_data);
+
+	void _control_find_duplicates_recursive(const Node *p_node, const String &p_id, int &r_count) const;
 
 #ifndef DISABLE_DEPRECATED
 	bool _has_focus_bind_compat_110250() const;
@@ -747,6 +750,9 @@ public:
 	String get_accessibility_name() const;
 
 	virtual String _get_accessibility_name() const;
+
+	void set_accessibility_id(const String &p_id);
+	String get_accessibility_id() const;
 
 	void set_accessibility_description(const String &p_description);
 	String get_accessibility_description() const;

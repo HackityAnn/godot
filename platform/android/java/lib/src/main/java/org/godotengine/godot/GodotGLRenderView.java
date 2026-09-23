@@ -54,6 +54,7 @@ import android.view.PointerIcon;
 import android.view.SurfaceView;
 
 import androidx.annotation.Keep;
+import androidx.annotation.Nullable;
 
 import java.io.InputStream;
 
@@ -80,6 +81,7 @@ class GodotGLRenderView extends GLSurfaceView implements GodotRenderView {
 	private final GodotInputHandler inputHandler;
 	private final GodotRenderer godotRenderer;
 	private final SparseArray<PointerIcon> customPointerIcons = new SparseArray<>();
+	private GodotAccessibilityBridge accessibilityBridge;
 
 	public GodotGLRenderView(Godot godot, GodotInputHandler inputHandler, XRMode xrMode, boolean useDebugOpengl, boolean shouldBeTranslucent) {
 		super(godot.getContext());
@@ -142,6 +144,7 @@ class GodotGLRenderView extends GLSurfaceView implements GodotRenderView {
 	@SuppressLint("ClickableViewAccessibility")
 	@Override
 	public boolean onTouchEvent(MotionEvent event) {
+		GodotAccessibilityBridge.onTouchEvent(accessibilityBridge, event);
 		super.onTouchEvent(event);
 		return inputHandler.onTouchEvent(event);
 	}
@@ -240,6 +243,12 @@ class GodotGLRenderView extends GLSurfaceView implements GodotRenderView {
 		return getPointerIcon();
 	}
 
+	@Override
+	public boolean onHoverEvent(MotionEvent event) {
+		GodotAccessibilityBridge.onHoverEvent(accessibilityBridge, event);
+		return super.onHoverEvent(event);
+	}
+
 	private void init(XRMode xrMode, boolean translucent, boolean useDebugOpengl) {
 		setPreserveEGLContextOnPause(true);
 		setFocusableInTouchMode(true);
@@ -288,5 +297,15 @@ class GodotGLRenderView extends GLSurfaceView implements GodotRenderView {
 	public void startRenderer() {
 		/* Set the renderer responsible for frame rendering */
 		setRenderer(godotRenderer);
+	}
+
+	@Override
+	public GodotAccessibilityBridge getAccessibilityBridge() {
+		return accessibilityBridge;
+	}
+
+	@Override
+	public void setAccessibilityBridge(@Nullable GodotAccessibilityBridge bridge) {
+		this.accessibilityBridge = bridge;
 	}
 }

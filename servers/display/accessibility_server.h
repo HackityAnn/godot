@@ -90,11 +90,22 @@ public:
 	virtual void window_activation_completed(DisplayServerEnums::WindowID p_window_id) = 0;
 	virtual void window_deactivation_completed(DisplayServerEnums::WindowID p_window_id) = 0;
 
+	/**
+	 * Pre-populates the accessibility tree for the given window by walking
+	 * the scene tree and queuing all visible nodes for the accessibility
+	 * update.  This must be called on the engine thread after the window is
+	 * created and the scene tree is ready, and before any platform adapter
+	 * can return node info. It ensures that the first
+	 * AccessibilityNodeProvider query on Android returns a populated tree.
+	 */
+	virtual void window_initial_populate(DisplayServerEnums::WindowID p_window_id) = 0;
+
 	virtual void update_set_role(const RID &p_id, AccessibilityServerEnums::AccessibilityRole p_role) = 0;
 	virtual void update_set_name(const RID &p_id, const String &p_name) = 0;
 	virtual void update_set_braille_label(const RID &p_id, const String &p_name) = 0;
 	virtual void update_set_braille_role_description(const RID &p_id, const String &p_description) = 0;
 	virtual void update_set_extra_info(const RID &p_id, const String &p_name_extra_info) = 0;
+	virtual void update_set_accessibility_id(const RID &p_id, const String &p_id_name) = 0;
 	virtual void update_set_description(const RID &p_id, const String &p_description) = 0;
 	virtual void update_set_value(const RID &p_id, const String &p_value) = 0;
 	virtual void update_set_tooltip(const RID &p_id, const String &p_tooltip) = 0;

@@ -30,8 +30,10 @@
 
 #include "check_button.h"
 
+#include "core/object/callable_mp.h"
 #include "scene/theme/theme_db.h"
 #include "servers/display/accessibility_server.h"
+#include "servers/display/accessibility_server_enums.h"
 
 Size2 CheckButton::get_icon_size() const {
 	Ref<Texture2D> on_tex;
@@ -84,6 +86,10 @@ Size2 CheckButton::get_minimum_size() const {
 	return minsize;
 }
 
+void CheckButton::_accessibility_action_click(const Variant &p_data) {
+	BaseButton::_accessibility_action_click(p_data);
+}
+
 void CheckButton::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ACCESSIBILITY_UPDATE: {
@@ -91,6 +97,7 @@ void CheckButton::_notification(int p_what) {
 			ERR_FAIL_COND(ae.is_null());
 
 			AccessibilityServer::get_singleton()->update_set_role(ae, AccessibilityServerEnums::AccessibilityRole::ROLE_CHECK_BUTTON);
+			AccessibilityServer::get_singleton()->update_add_action(ae, AccessibilityServerEnums::AccessibilityAction::ACTION_CLICK, callable_mp(this, &CheckButton::_accessibility_action_click));
 		} break;
 
 		case NOTIFICATION_THEME_CHANGED:

@@ -41,6 +41,10 @@
 #include "core/os/os.h"
 #include "servers/display/native_menu.h"
 
+#ifdef ACCESSKIT_ENABLED
+#include "servers/display/accessibility_server.h"
+#endif
+
 #if defined(RD_ENABLED)
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/rendering_device.h"
@@ -67,6 +71,14 @@ DisplayServerAndroid *DisplayServerAndroid::get_singleton() {
 
 bool DisplayServerAndroid::has_feature(DisplayServerEnums::Feature p_feature) const {
 	switch (p_feature) {
+#ifdef ACCESSKIT_ENABLED
+		case DisplayServerEnums::FEATURE_ACCESSIBILITY_SCREEN_READER: {
+			// SceneTree only advances accessibility updates on display servers
+			// that advertise this feature. Without this, Android can serve the
+			// bootstrap root but never commits the populated AccessKit snapshot.
+			return AccessibilityServer::get_singleton()->is_supported();
+		} break;
+#endif
 #ifndef DISABLE_DEPRECATED
 		case DisplayServerEnums::FEATURE_GLOBAL_MENU: {
 			return (native_menu && native_menu->has_feature(NativeMenu::FEATURE_GLOBAL_MENU));
@@ -102,6 +114,18 @@ bool DisplayServerAndroid::has_feature(DisplayServerEnums::Feature p_feature) co
 		default:
 			return false;
 	}
+}
+
+int DisplayServerAndroid::accessibility_screen_reader_active() const {
+#ifdef ACCESSKIT_ENABLED
+	// Android virtual-view clients (including UI Automator) do not necessarily
+	// register as a system screen reader. Once the production AccessKit bridge
+	// is present, the engine must keep its committed snapshots current for
+	// those clients just as it does for TalkBack.
+	return 1;
+#else
+	return -1;
+#endif
 }
 
 String DisplayServerAndroid::get_name() const {
@@ -744,6 +768,19 @@ void DisplayServerAndroid::free_vulkan_global_context() {
 void DisplayServerAndroid::reset_window() {
 #if defined(RD_ENABLED)
 	if (rendering_context_global) {
+		// Uninstall the accessibility bridge first so that pending events
+		// are flushed while the adapter is still alive.  Destroying the
+		// accessibility window while the bridge is attached would leave
+		// stale virtual nodes in the Android framework.
+#ifdef ACCESSKIT_ENABLED
+		GodotJavaWrapper *godot_java = OS_Android::get_singleton()->get_godot_java();
+		if (godot_java) {
+			godot_java->uninstall_accessibility_bridge();
+		}
+		AccessibilityServer::get_singleton()->window_destroy(
+			DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
+
 		if (rendering_device) {
 			rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
 		}
@@ -776,6 +813,19 @@ void DisplayServerAndroid::reset_window() {
 		if (rendering_device) {
 			rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
 		}
+
+		// Recreate the accessibility window and re-install the bridge on
+		// the render view.  The adapter must exist before the bridge is
+		// attached so the first node query from TalkBack succeeds.
+#ifdef ACCESSKIT_ENABLED
+		AccessibilityServer::get_singleton()->window_create(
+			DisplayServerEnums::MAIN_WINDOW_ID, nullptr);
+		AccessibilityServer::get_singleton()->window_initial_populate(
+			DisplayServerEnums::MAIN_WINDOW_ID);
+		if (godot_java) {
+			godot_java->install_accessibility_bridge();
+		}
+#endif
 	}
 #endif
 }
@@ -787,11 +837,40 @@ void DisplayServerAndroid::notify_surface_changed(int p_width, int p_height) {
 }
 
 void DisplayServerAndroid::notify_application_paused() {
+	// Deactivate the accessibility bridge so that the platform adapter
+	// stops requesting tree updates.  Tree updates are paused while
+	// the engine is backgrounded and clients will receive a deactivation
+	// event rather than stale snapshots.
+#ifdef ACCESSKIT_ENABLED
+	GodotJavaWrapper *godot_java = OS_Android::get_singleton()->get_godot_java();
+	if (godot_java) {
+		godot_java->uninstall_accessibility_bridge();
+	}
+	AccessibilityServer::get_singleton()->window_destroy(
+		DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
+
 #if defined(RD_ENABLED)
 	if (rendering_device) {
 		rendering_device->update_pipeline_cache();
 	}
 #endif // defined(RD_ENABLED)
+}
+
+void DisplayServerAndroid::notify_application_resumed() {
+	// Recreate the accessibility window and re-install the bridge so
+	// that TalkBack / UIAutomator can resume querying the tree.  The
+	// bridge will receive a fresh initial tree update on activation.
+#ifdef ACCESSKIT_ENABLED
+	if (AccessibilityServer *accessibility_server = AccessibilityServer::get_singleton()) {
+		accessibility_server->window_create(
+			DisplayServerEnums::MAIN_WINDOW_ID, nullptr);
+	}
+	GodotJavaWrapper *godot_java = OS_Android::get_singleton()->get_godot_java();
+	if (godot_java) {
+		godot_java->install_accessibility_bridge();
+	}
+#endif
 }
 
 DisplayServerAndroid::DisplayServerAndroid(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Vector2i *p_position, const Vector2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
@@ -847,10 +926,47 @@ DisplayServerAndroid::DisplayServerAndroid(const String &p_rendering_driver, Dis
 
 	Input::get_singleton()->set_event_dispatch_function(_dispatch_input_events);
 
+	// Create the accessibility window so that the native AccessKit adapter
+	// can build and serve the scene tree.  The window ID must match the
+	// Java-side {@code GodotAccessibilityBridge.WINDOW_ID} (MAIN_WINDOW_ID).
+	// This happens after the rendering context is ready but before the
+	// Java bridge is installed, so the adapter exists when the bridge
+	// receives its first node query.
+#ifdef ACCESSKIT_ENABLED
+	AccessibilityServer::get_singleton()->window_create(
+		DisplayServerEnums::MAIN_WINDOW_ID, nullptr);
+#endif
+
+	// Install the accessibility bridge on the render view (narrow native interface
+	// per architecture: DisplayServerAndroid owns the lifecycle hook).
+	GodotJavaWrapper *godot_java = OS_Android::get_singleton()->get_godot_java();
+	if (godot_java) {
+		godot_java->install_accessibility_bridge();
+	}
+
 	r_error = OK;
 }
 
 DisplayServerAndroid::~DisplayServerAndroid() {
+	// Uninstall the accessibility bridge first so that pending events are
+	// flushed while the adapter is still alive. window_destroy exchanges
+	// android_queued_events/android_java_action_events to nullptr and frees
+	// them; if it runs before uninstall_accessibility_bridge those events
+	// are silently dropped when flushEvents() hits a null adapter.
+	GodotJavaWrapper *godot_java = OS_Android::get_singleton()->get_godot_java();
+	if (godot_java) {
+		godot_java->uninstall_accessibility_bridge();
+	}
+
+#ifdef ACCESSKIT_ENABLED
+	// Main::cleanup() can destroy AccessibilityServer before OS_Android releases
+	// this display server. In that shutdown path its own destructor owns adapter
+	// cleanup; otherwise release the Android window after detaching the bridge.
+	if (AccessibilityServer *accessibility_server = AccessibilityServer::get_singleton()) {
+		accessibility_server->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+	}
+#endif
+
 	if (native_menu) {
 		memdelete(native_menu);
 		native_menu = nullptr;

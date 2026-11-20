@@ -1077,6 +1077,12 @@ _FORCE_INLINE_ void AccessibilityServerAccessKit::_ensure_node(const RID &p_id, 
 		if (!full_name.is_empty()) {
 			accesskit_node_set_label(p_ae->node, full_name.utf8().ptr());
 		}
+#ifndef ANDROID_ENABLED
+		// Re-apply the stable automation id too (see update_set_accessibility_id).
+		if (!p_ae->accessibility_id.is_empty()) {
+			accesskit_node_set_author_id(p_ae->node, p_ae->accessibility_id.utf8().ptr());
+		}
+#endif
 
 		// Food Forest postmortem (task 0295, 2026-09-09): confirmed live (rid rebuild
 		// counts logged and cross-checked against a role filter) that text-run elements
@@ -1215,6 +1221,19 @@ void AccessibilityServerAccessKit::update_set_accessibility_id(const RID &p_id, 
 		return;
 	}
 	ae->accessibility_id = p_id_name;
+
+#ifndef ANDROID_ENABLED
+	// Desktop adapters expose AccessKit's author_id as the platform's stable automation id: AT-SPI's
+	// AccessibleId on Linux, UIA's AutomationId on Windows. That is what an automation client (the
+	// pipelines' Linux flow runner) selects by, the same `accessibility_id` Maestro sees on Android
+	// as a resource id.
+	_ensure_node(p_id, ae);
+	if (p_id_name.is_empty()) {
+		accesskit_node_clear_author_id(ae->node);
+	} else {
+		accesskit_node_set_author_id(ae->node, p_id_name.utf8().ptr());
+	}
+#endif
 
 #ifdef ANDROID_ENABLED
 	// Android's adapter allocates virtual-view IDs lazily, so their numeric

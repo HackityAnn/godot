@@ -35,6 +35,7 @@
 #include "core/os/mutex.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/display/accessibility_server.h"
 
 #include <accesskit.h>
@@ -64,6 +65,10 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 
 		accesskit_role role = ACCESSKIT_ROLE_UNKNOWN;
 		accesskit_node *node = nullptr;
+		// True once this element's node has been pushed to AccessKit (since the adapter last
+		// activated): it is in AccessKit's tree, and a parent can list its id without re-sending
+		// it. `node == nullptr` alone cannot tell "never built" from "already pushed" (see below).
+		bool pushed = false;
 
 		// Food Forest postmortem (task 0295, 2026-09-09): accesskit_tree_update_push_node
 		// consumes the node it's given (ownership transfers to AccessKit), so callers
@@ -85,6 +90,10 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 		Vector<float> text_run_cached_char_widths;
 	};
 	mutable RID_PtrOwner<AccessibilityElement> rid_owner{ 65536, 1048576 };
+	// Set by the adapter's (de)activation callbacks, which may run off the main thread; the next
+	// tree build (main thread) clears every element's `pushed` flag.
+	SafeFlag forget_pushed_pending;
+	void _forget_pushed();
 
 	struct WindowData {
 		// Adapter.

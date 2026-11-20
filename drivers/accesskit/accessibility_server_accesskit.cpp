@@ -191,6 +191,23 @@ void AccessibilityServerAccessKit::_accessibility_deactivation_callback(void *p_
 
 	wd->activated = false;
 	wd->update.clear();
+	// Adapter thread: only flag it; the main thread resets in the next tree build.
+	static_cast<AccessibilityServerAccessKit *>(get_singleton())->forget_pushed_pending.set();
+}
+
+// The adapter's tree is gone (deactivated) or starts over (activated): nothing of this window is
+// in it any more, so every element must be sent in full again the next time it is listed.
+void AccessibilityServerAccessKit::_forget_pushed() {
+	if (!forget_pushed_pending.is_set()) {
+		return;
+	}
+	forget_pushed_pending.clear();
+	for (const RID &rid : rid_owner.get_owned_list()) {
+		AccessibilityElement *ae = rid_owner.get_or_null(rid);
+		if (ae) {
+			ae->pushed = false;
+		}
+	}
 }
 
 void AccessibilityServerAccessKit::_accessibility_action_callback(struct accesskit_action_request *p_request, void *p_user_data) {
@@ -303,6 +320,7 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_initial_tree
 	accesskit_tree_update_push_node(tree_update, win_id, win_node);
 
 	print_verbose(vformat("Accessibility: window %d adapter activated.", window_id));
+	static_cast<AccessibilityServerAccessKit *>(get_singleton())->forget_pushed_pending.set(); // Reset on the main thread.
 
 	if (wd->activate.is_valid()) {
 		wd->activate.call_deferred(); // Should be called on main thread only.
@@ -395,6 +413,7 @@ void AccessibilityServerAccessKit::window_deactivation_completed(DisplayServerEn
 }
 
 void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::WindowID p_window_id) {
+	_forget_pushed();
 	WindowData *wd = windows.getptr(p_window_id);
 	if (!wd) {
 		return;
@@ -491,7 +510,7 @@ void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::W
 		if (element && element->node) {
 			for (const RID &child_rid : element->children) {
 				AccessibilityElement *child_element = rid_owner.get_or_null(child_rid);
-				if (child_element && !child_element->node) {
+				if (child_element && !child_element->node && !child_element->pushed) {
 					_ensure_node(child_rid, child_element);
 					initial_worklist.push_back(child_rid);
 #ifdef ANDROID_ENABLED
@@ -505,6 +524,7 @@ void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::W
 			}
 			accesskit_tree_update_push_node(initial_tree_update, _platform_node_id(wd, rid), element->node);
 			element->node = nullptr;
+			element->pushed = true;
 		}
 	}
 	wd->update.clear();
@@ -946,6 +966,7 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 	ERR_FAIL_COND_V(!static_cast<AccessibilityServerAccessKit *>(get_singleton())->windows.has(window_id), nullptr);
 	WindowData &wd = static_cast<AccessibilityServerAccessKit *>(get_singleton())->windows[window_id];
 
+	static_cast<AccessibilityServerAccessKit *>(get_singleton())->_forget_pushed();
 	static_cast<AccessibilityServerAccessKit *>(get_singleton())->in_accessibility_update = true;
 	if (static_cast<AccessibilityServerAccessKit *>(get_singleton())->update_cb.is_valid()) {
 		static_cast<AccessibilityServerAccessKit *>(get_singleton())->update_cb.call(window_id);
@@ -1001,7 +1022,10 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 		if (ae && ae->node) {
 			for (const RID &child_rid : ae->children) {
 				AccessibilityElement *child_ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(child_rid);
-				if (child_ae && !child_ae->node) {
+				// Only a child AccessKit has never seen needs a node here. Re-ensuring a child
+				// that is already in the tree builds it BARE (no children, no properties) and
+				// pushes that, which drops its whole subtree from AccessKit's tree.
+				if (child_ae && !child_ae->node && !child_ae->pushed) {
 					static_cast<AccessibilityServerAccessKit *>(get_singleton())->_ensure_node(child_rid, child_ae);
 					worklist.push_back(child_rid);
 #ifdef ANDROID_ENABLED
@@ -1015,6 +1039,7 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 			}
 			accesskit_tree_update_push_node(tree_update, static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, rid), ae->node);
 			ae->node = nullptr;
+			ae->pushed = true;
 		}
 	}
 	wd.update.clear();
@@ -1371,10 +1396,16 @@ void AccessibilityServerAccessKit::update_add_child(const RID &p_id, const RID &
 	// reproduced on Food Forest's login/register screen transition). A no-op when the
 	// child already has a node (the overwhelmingly common case, since most children are
 	// independently queued too) -- _ensure_node only acts when p_ae->node is still null.
-#ifdef ANDROID_ENABLED
-	bool child_was_new = !other_ae->node;
-#endif
-	_ensure_node(p_child_id, other_ae);
+	// Not for a child that is already in AccessKit's tree: listing its id is enough, and
+	// re-ensuring it here would push it BARE -- no children -- which drops its whole subtree
+	// from the tree. With a queued descendant in the same update, accesskit_consumer then
+	// panics ("called `Option::unwrap()` on a `None` value", tree.rs process_changes):
+	// 2026-11-20, world-farmer on Linux/AT-SPI -- a VBox re-pushed bare under its updated
+	// parent dropped its button while the button itself was being updated.
+	const bool child_was_new = !other_ae->node && !other_ae->pushed;
+	if (child_was_new) {
+		_ensure_node(p_child_id, other_ae);
+	}
 #ifdef ANDROID_ENABLED
 	if (child_was_new) {
 		// Task 0295 postmortem continued (Food Forest, 2026-09-09): see WindowData::

@@ -129,7 +129,6 @@ class GodotVulkanRenderView extends VkSurfaceView implements GodotRenderView {
 	@SuppressLint("ClickableViewAccessibility")
 	@Override
 	public boolean onTouchEvent(MotionEvent event) {
-		GodotAccessibilityBridge.onTouchEvent(accessibilityBridge, event);
 		super.onTouchEvent(event);
 		return mInputHandler.onTouchEvent(event);
 	}

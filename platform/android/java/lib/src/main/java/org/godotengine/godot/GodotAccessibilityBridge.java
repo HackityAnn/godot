@@ -201,7 +201,7 @@ public class GodotAccessibilityBridge {
 			flushEvents();
 			hostView.setAccessibilityDelegate(null);
 			// Null the provider first so provider accesses in other threads
-			// (onTouchEvent, provider queries) see null before installed flips.
+			// (provider queries) see null before installed flips.
 			provider = null;
 			installed = false;
 		}
@@ -244,14 +244,16 @@ public class GodotAccessibilityBridge {
 		bridge.onHoverEvent(event);
 	}
 
-	/** Static helper for render views to forward touch events to this bridge. */
-	public static boolean onTouchEvent(@Nullable GodotAccessibilityBridge bridge,
-								   @NonNull MotionEvent event) {
-		if (bridge == null || !bridge.isInstalled()) {
-			return false;
-		}
-		return bridge.onTouchEvent(event);
-	}
+	/*
+	 * There is deliberately no touch hook here. An earlier version turned every ACTION_DOWN into an
+	 * accessibility ACTION_CLICK on the node under the finger while the touch also went on to the
+	 * normal input path, so with any accessibility client attached (TalkBack, Maestro's UiAutomation)
+	 * one tap pressed a Button twice -- once on touch-down, once on release -- and a drag starting on a
+	 * button clicked it. Maestro and raw taps reach Godot as real touches; TalkBack's double-tap
+	 * activation arrives as ACTION_CLICK through the node provider's performAction(). Neither needs a
+	 * synthesized click, and the design contract says the bridge must not change ordinary touch input
+	 * (world-farmer 0171, 2026-11-20; runner-game d9e4804 had worked around the same double delivery).
+	 */
 
 	/** Forwards hover exploration without consuming the render view's event. */
 	public void onHoverEvent(@NonNull MotionEvent event) {
@@ -265,61 +267,6 @@ public class GodotAccessibilityBridge {
 		} catch (LinkageError ignored) {
 			nativeBridgeAvailable = false;
 		}
-	}
-
-	/**
-	 * Maps touch coordinates to the underlying accessibility virtual view and
-	 * dispatches an ACTION_CLICK so that automation tools (TalkBack, Maestro)
-	 * can interact with the Godot scene tree without instrumenting the app.
-	 *
-	 * <p>The touch event is <em>not</em> consumed — the render view continues
-	 * to process it for normal game input.  Only the accessibility side-effect
-	 * (the click action) is triggered.</p>
-	 *
-	 * @return {@code false} always, to preserve normal touch handling.
-	 */
-	private boolean onTouchEvent(@NonNull MotionEvent event) {
-		if (!installed || !nativeBridgeAvailable) {
-			return false;
-		}
-		// Only handle ACTION_DOWN — we only need the initial press.
-		if (event.getActionMasked() != MotionEvent.ACTION_DOWN) {
-			return false;
-		}
-		// Cache provider after the installed/native guard; it may be nulled
-		// by uninstall() between the guard check and this line.
-		GodotAccessibilityNodeProvider localProvider = provider;
-		if (localProvider == null) {
-			return false;
-		}
-		try {
-			final float x = event.getX();
-			final float y = event.getY();
-			// Walk from the last (top-most) virtual view to the first to match
-			// Android's hit-order for touch events.  We start at the largest
-			// plausible virtual-id and step backwards until we find the touch
-			// hit or run out of ids.
-			final int maxId = 256;
-			for (int id = maxId; id >= -1; id--) {
-				AccessibilityNodeInfo node = localProvider.createAccessibilityNodeInfo(id);
-				if (node == null) {
-					continue;
-				}
-				try {
-					android.graphics.Rect bounds = new android.graphics.Rect();
-					node.getBoundsInScreen(bounds);
-					if (bounds.contains((int) x, (int) y)) {
-						performAction(id, AccessibilityNodeInfoCompat.ACTION_CLICK, null);
-						return false; // do not consume — normal handling continues.
-					}
-				} finally {
-					node.recycle();
-				}
-			}
-		} catch (LinkageError ignored) {
-			nativeBridgeAvailable = false;
-		}
-		return false;
 	}
 
 	/**

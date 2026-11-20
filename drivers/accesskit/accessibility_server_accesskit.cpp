@@ -486,7 +486,7 @@ void AccessibilityServerAccessKit::window_initial_populate(DisplayServerEnums::W
 		initial_worklist.push_back(rid);
 	}
 	for (uint32_t i = 0; i < initial_worklist.size(); i++) {
-		const RID &rid = initial_worklist[i];
+		const RID rid = initial_worklist[i]; // A copy: the push_back below can reallocate (see _accessibility_build_tree_update).
 		AccessibilityElement *element = rid_owner.get_or_null(rid);
 		if (element && element->node) {
 			for (const RID &child_rid : element->children) {
@@ -966,8 +966,8 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 	// pulled in through ae->children turns out not to have a node yet) -- inserting
 	// into a HashSet while iterating it directly is unsafe (a rehash can invalidate
 	// the very iterator driving the loop). Snapshotting into a plain, appendable
-	// LocalVector up front and indexing by position sidesteps that: appending to it
-	// while looping never invalidates the elements already visited.
+	// LocalVector up front and indexing by position sidesteps that -- as long as each
+	// element is read by value (see below): appending can reallocate the vector.
 	//
 	// Task 0295 postmortem (Food Forest, 2026-09-09): the earlier single-level fix in
 	// update_add_child (this file) only covered a child pushed there explicitly via a
@@ -990,7 +990,13 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 		worklist.push_back(rid);
 	}
 	for (uint32_t i = 0; i < worklist.size(); i++) {
-		const RID &rid = worklist[i];
+		// A copy, never `const RID &`: the loop below appends to `worklist`, and a LocalVector
+		// that grows reallocates, leaving a reference to worklist[i] pointing at freed memory.
+		// The node was then pushed under a garbage id (seen: 48 instead of the LineEdit text
+		// container's real id after typing), which accesskit_consumer rejects with a panic --
+		// "TreeUpdate includes N nodes which are neither in the current tree nor a child of
+		// another node from the update" -- aborting the process (2026-11-20, Linux/AT-SPI).
+		const RID rid = worklist[i];
 		AccessibilityElement *ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(rid);
 		if (ae && ae->node) {
 			for (const RID &child_rid : ae->children) {

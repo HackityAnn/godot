@@ -90,6 +90,11 @@ void CanvasItem::set_visible(bool p_visible) {
 	}
 
 	visible = p_visible;
+	// FLAG_HIDDEN is sent from NOTIFICATION_ACCESSIBILITY_UPDATE only, so the node has to be marked
+	// dirty here. Showing a Control happened to do that through _size_changed(), hiding never did:
+	// a hidden panel stayed in the accessibility tree with its old text (world-farmer 0176). AccessKit
+	// drops a hidden node's whole subtree, so the node itself is enough.
+	queue_accessibility_update();
 
 	if (!parent_visible_in_tree) {
 		notification(NOTIFICATION_VISIBILITY_CHANGED);

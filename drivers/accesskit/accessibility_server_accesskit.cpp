@@ -966,12 +966,16 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 	ERR_FAIL_COND_V(!static_cast<AccessibilityServerAccessKit *>(get_singleton())->windows.has(window_id), nullptr);
 	WindowData &wd = static_cast<AccessibilityServerAccessKit *>(get_singleton())->windows[window_id];
 
-	static_cast<AccessibilityServerAccessKit *>(get_singleton())->_forget_pushed();
-	static_cast<AccessibilityServerAccessKit *>(get_singleton())->in_accessibility_update = true;
-	if (static_cast<AccessibilityServerAccessKit *>(get_singleton())->update_cb.is_valid()) {
-		static_cast<AccessibilityServerAccessKit *>(get_singleton())->update_cb.call(window_id);
+	AccessibilityServerAccessKit *self = static_cast<AccessibilityServerAccessKit *>(get_singleton());
+	const bool nodes_only = self->build_nodes_only;
+	if (!nodes_only) {
+		self->_forget_pushed();
+		self->in_accessibility_update = true;
+		if (self->update_cb.is_valid()) {
+			self->update_cb.call(window_id);
+		}
+		self->in_accessibility_update = false;
 	}
-	static_cast<AccessibilityServerAccessKit *>(get_singleton())->in_accessibility_update = false;
 
 	AccessibilityElement *focus_ae = static_cast<AccessibilityServerAccessKit *>(get_singleton())->rid_owner.get_or_null(static_cast<AccessibilityServerAccessKit *>(get_singleton())->focus);
 	uint32_t update_size = wd.update.size();
@@ -980,6 +984,35 @@ accesskit_tree_update *AccessibilityServerAccessKit::_accessibility_build_tree_u
 	if (focus_ae && focus_ae->window_id == window_id) {
 		ac_focus = static_cast<AccessibilityServerAccessKit *>(get_singleton())->_platform_node_id(&wd, static_cast<AccessibilityServerAccessKit *>(get_singleton())->focus);
 	}
+	// A focus move goes out on its own, ahead of the node changes of the same pass. When one
+	// update both moves the focus off a node and hides that node's ancestor (a sheet closing
+	// under the button that closed it), AccessKit drops the formerly focused node for good: once
+	// the ancestor is shown again Godot re-sends the node and its parent lists it, yet the
+	// platform adapter never exposes it again. On Linux the AT-SPI tree then misses exactly the
+	// control that last had focus (world-farmer's Map layers sheet: its Close button gone after
+	// the second open, every run; closed with Escape instead, the clicked toggle went missing).
+	// Sent as two updates -- the focus alone while the old focus node is still shown, then the
+	// node changes -- it survives (20 open/close rounds, 0 lost). Only when the new focus is
+	// already in AccessKit's tree: a focus-only update cannot name a node this pass creates.
+	// Linux only: update_if_active sends the held-back second update on that platform alone.
+#ifdef LINUXBSD_ENABLED
+	if (!nodes_only && update_size > 0 && wd.has_last_sent_focus && ac_focus != wd.last_sent_focus) {
+		bool focus_known;
+		if (focus_ae && focus_ae->window_id == window_id) {
+			focus_known = focus_ae->pushed;
+		} else {
+			AccessibilityElement *root_ae = self->rid_owner.get_or_null(wd.root_id);
+			focus_known = root_ae && root_ae->pushed;
+		}
+		if (focus_known) {
+			wd.nodes_pending_after_focus = true;
+			wd.last_sent_focus = ac_focus;
+			return accesskit_tree_update_with_focus(ac_focus);
+		}
+	}
+#endif
+	wd.last_sent_focus = ac_focus;
+	wd.has_last_sent_focus = true;
 	accesskit_tree_update *tree_update = (update_size > 0) ? accesskit_tree_update_with_capacity_and_focus(update_size, ac_focus) : accesskit_tree_update_with_focus(ac_focus);
 
 	// Worklist, not a direct `for (const RID &rid : wd.update)`: wd.update is a
@@ -1065,6 +1098,13 @@ void AccessibilityServerAccessKit::update_if_active(const Callable &p_callable) 
 #endif
 #ifdef LINUXBSD_ENABLED
 		accesskit_unix_adapter_update_if_active(window.value.adapter, _accessibility_build_tree_update, (void *)(size_t)window.key);
+		if (window.value.nodes_pending_after_focus) {
+			// The first build sent only a focus move; the node changes it held back go out now.
+			window.value.nodes_pending_after_focus = false;
+			build_nodes_only = true;
+			accesskit_unix_adapter_update_if_active(window.value.adapter, _accessibility_build_tree_update, (void *)(size_t)window.key);
+			build_nodes_only = false;
+		}
 #endif
 #ifdef ANDROID_ENABLED
 	if (window.value.activated) {

@@ -110,6 +110,11 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 		RID root_id;
 		bool initial_update_completed = false;
 		HashSet<RID> update;
+		// The focus the adapter last received, and whether this pass's node changes are still to go
+		// out after a focus move that was sent on its own (see _accessibility_build_tree_update).
+		accesskit_node_id last_sent_focus = 0;
+		bool has_last_sent_focus = false;
+		bool nodes_pending_after_focus = false;
 		Callable activate;
 		Callable deactivate;
 		bool activated = false;
@@ -236,6 +241,8 @@ class AccessibilityServerAccessKit : public AccessibilityServer {
 #endif
 
 	bool in_accessibility_update = false;
+	// Set for the second build of a split update: the first already processed the scene.
+	bool build_nodes_only = false;
 	Callable update_cb;
 
 public:

@@ -94,3 +94,35 @@ original, unpatched `libaccesskit.a`. Rebuilding for `aarch64-linux-android` wit
 `cargo build --release --target aarch64-linux-android` should produce it, once cross-toolchain
 env vars are pointed at the NDK's `aarch64-linux-android24-clang` instead, but this has not
 been done or tested.
+
+## Linux: `accesskit_atspi_common` scroll-reveal patch (world-farmer task 0700, 2026-12-16)
+
+`bin/build_deps/accesskit/lib/linux/x86_64/static/libaccesskit.a` is now ALSO built from this
+directory (it was AccessKit's upstream prebuilt; that file is kept beside it as
+`libaccesskit.a.upstream-0.23-bak-2026-12-16` for rollback), because of a bug in the AT-SPI
+adapter (`accesskit_atspi_common/src/adapter.rs`, unfixed upstream as of 0.21.2):
+
+- `common_filter` excludes the subtree of a node lying outside a `clips_children` parent (Godot
+  sets that flag for every Control with `clip_contents`, e.g. a ScrollContainer), unless a
+  neighbouring sibling is inside it.
+- The adapter re-evaluates a node's filter only in `node_updated`, i.e. only when that node's
+  own data changed. Scrolling changes only the scrolled content node, never its descendants.
+- So a control that started below a scroll view's fold was never registered on D-Bus once
+  scrolled into view: listed under its parent (child lookups filter live) but every call on it
+  answered `Unknown object`. AT-SPI clients (the e2e runner, screen readers) could not see it.
+  Seen on world-farmer's Settings page (Effects stepper) and tile sheet (strip rows).
+
+The patch: when an updated node's transform, bounds or clips flag changed, `recheck_descendants`
+walks its subtree and applies the same add/remove the adapter applies to an updated node whose
+filter result changed.
+
+Build (Linux host, no cross toolchain needed):
+
+```
+cd misc/accesskit_android_patches/accesskit-c
+cargo build --release --target x86_64-unknown-linux-gnu
+cp target/x86_64-unknown-linux-gnu/release/libaccesskit.a ../../../bin/build_deps/accesskit/lib/linux/x86_64/static/
+cd ../../.. && scons platform=linuxbsd target=template_debug && scons platform=linuxbsd target=template_release
+```
+
+This build also carries the patched `accesskit_consumer` above (diagnostic panics only).

@@ -44,3 +44,4 @@ debug = true
 [patch.crates-io]
 accesskit_android = { path = "../accesskit_android" }
 accesskit_consumer = { path = "../accesskit_consumer" }
+accesskit_atspi_common = { path = "../accesskit_atspi_common" }
